@@ -329,11 +329,7 @@ fn install(cfg: Config) -> Result<()> {
     CONFIG.set(cfg).map_err(|_| WSAEALREADY)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn winsocks5_install_ipv4(
-    ip: u32,
-    port: u16,
-    timeout_ms: u32,
-) -> i32 {
+pub extern "system" fn winsocks5_install_ipv4(ip: u32, port: u16, timeout_ms: u32) -> i32 {
     if ip == 0 || port == 0 || timeout_ms == 0 {
         return WSAEINVAL;
     }

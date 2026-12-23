@@ -67,6 +67,10 @@ pub(super) fn get_result(
     wait: i32,
     flags: *mut u32,
 ) -> i32 {
+    if flags.is_null() {
+        unsafe { WSASetLastError(WSAEFAULT) };
+        return 0;
+    }
     if wait != 0
         && let Some(entry) = lookup(s)
     {
