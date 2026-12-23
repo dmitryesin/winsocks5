@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "winsock-socks5-router-core"
+name = "winsocks5-core"
 version = "0.1.0"

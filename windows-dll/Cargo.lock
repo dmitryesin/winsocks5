@@ -19,14 +19,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "winsock-socks5-router-core"
+name = "winsocks5-core"
 version = "0.1.0"
 
 [[package]]
-name = "winsock-socks5-router-windows"
+name = "winsocks5-windows"
 version = "0.1.0"
 dependencies = [
- "winsock-socks5-router-core",
+ "winsocks5-core",
  "minhook",
  "socket2",
  "windows-sys",

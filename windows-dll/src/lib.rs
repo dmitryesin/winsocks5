@@ -1,11 +1,11 @@
 mod hooks;
-pub use hooks::winsock_socks5_router_install_ipv4;
+pub use hooks::winsocks5_install_ipv4;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::io::IntoRawSocket;
 use std::time::Duration;
-use winsock_socks5_router_core::{Address, Socks5Client};
+use winsocks5_core::{Address, Socks5Client};
 #[unsafe(no_mangle)]
-pub extern "system" fn winsock_socks5_router_connect_ipv4(
+pub extern "system" fn winsocks5_connect_ipv4(
     proxy_ipv4: u32,
     proxy_port: u16,
     target_ipv4: u32,
@@ -53,7 +53,7 @@ mod tests {
             assert_eq!(request, [5, 1, 0, 1, 1, 2, 3, 4, 1, 187]);
             client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1, 42])
         });
-        let raw = winsock_socks5_router_connect_ipv4(0x7f000001, port, 0x01020304, 443, 3000);
+        let raw = winsocks5_connect_ipv4(0x7f000001, port, 0x01020304, 443, 3000);
         assert_ne!(raw, usize::MAX);
         let mut connection = unsafe { TcpStream::from_raw_socket(raw as _) };
         let mut data = [0];

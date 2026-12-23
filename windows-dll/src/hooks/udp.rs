@@ -2,7 +2,7 @@
 use super::*;
 use completion::Operation;
 use std::collections::VecDeque;
-use winsock_socks5_router_core::{decode_udp, encode_udp};
+use winsocks5_core::{decode_udp, encode_udp};
 
 struct Job {
     cancelled: Arc<AtomicBool>,

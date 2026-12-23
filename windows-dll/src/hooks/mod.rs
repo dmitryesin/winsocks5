@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Networking::WinSock::*,
     System::{IO::*, LibraryLoader::*, Threading::*},
 };
-use winsock_socks5_router_core::{Address, Socks5Client};
+use winsocks5_core::{Address, Socks5Client};
 mod completion;
 mod ready;
 mod tcp;
@@ -290,7 +290,7 @@ fn install(cfg: Config) -> Result<()> {
     if unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            winsock_socks5_router_install_ipv4 as *const u16,
+            winsocks5_install_ipv4 as *const u16,
             &mut module,
         )
     } == 0
@@ -329,7 +329,7 @@ fn install(cfg: Config) -> Result<()> {
     CONFIG.set(cfg).map_err(|_| WSAEALREADY)
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn winsock_socks5_router_install_ipv4(
+pub extern "system" fn winsocks5_install_ipv4(
     ip: u32,
     port: u16,
     timeout_ms: u32,
