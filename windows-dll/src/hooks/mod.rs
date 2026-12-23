@@ -192,6 +192,9 @@ fn close(s: SOCKET) -> i32 {
                 op.store(true, Ordering::Release)
             }
             st.udp.closed.store(true, Ordering::Release);
+            let session = st.udp.clone();
+            drop(st);
+            session.cancel_queued();
         }
     }
     unsafe { WSASetLastError(saved) };
@@ -265,6 +268,25 @@ macro_rules! hook {
     }};
 }
 
+struct HookList {
+    targets: Vec<*mut c_void>,
+    rollback: bool,
+}
+impl HookList {
+    fn push(&mut self, target: *mut c_void) {
+        self.targets.push(target);
+    }
+}
+impl Drop for HookList {
+    fn drop(&mut self) {
+        if self.rollback {
+            for &target in self.targets.iter().rev() {
+                let _ = unsafe { MinHook::remove_hook(target) };
+            }
+        }
+    }
+}
+
 fn install(cfg: Config) -> Result<()> {
     let probe = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(error)?;
     let mut ex: LPFN_CONNECTEX = None;
@@ -297,7 +319,10 @@ fn install(cfg: Config) -> Result<()> {
     {
         return Err(WSAEFAULT);
     }
-    let mut list = Vec::new();
+    let mut list = HookList {
+        targets: Vec::new(),
+        rollback: true,
+    };
     hook!(list,connect,route,(s:SOCKET,p:*const SOCKADDR,n:i32)->i32);
     hook!(list,WSAConnect,wsa_connect,(s:SOCKET,p:*const SOCKADDR,n:i32,a:*const WSABUF,b:*mut WSABUF,c:*const QOS,d:*const QOS)->i32);
     hook!(list,ex,tcp::connect_ex,(s:SOCKET,p:*const SOCKADDR,n:i32,data:*const c_void,size:u32,sent:*mut u32,ov:*mut OVERLAPPED)->i32);
@@ -322,9 +347,10 @@ fn install(cfg: Config) -> Result<()> {
     hook!(list,WSARecv,udp::wsa_recv,(s:SOCKET,p:*const WSABUF,n:u32,read:*mut u32,f:*mut u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
     hook!(list,CreateIoCompletionPort,completion::associate,(file:HANDLE,port:HANDLE,key:usize,threads:u32)->HANDLE);
     hook!(list,CancelIoEx,completion::cancel,(file:HANDLE,ov:*const OVERLAPPED)->i32);
-    for &p in &list {
+    for &p in &list.targets {
         unsafe { MinHook::queue_enable_hook(p) }.map_err(|_| WSAEOPNOTSUPP)?
     }
+    list.rollback = false;
     unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)?;
     CONFIG.set(cfg).map_err(|_| WSAEALREADY)
 }

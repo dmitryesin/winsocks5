@@ -574,3 +574,41 @@ pub(super) fn wsa_recv(
         read,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn cancelled_queued_job_completes_while_active_job_is_blocked() {
+        let queue = Arc::new(Queue::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        queue
+            .submit(
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }),
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        queue
+            .submit(
+                cancelled.clone(),
+                Box::new(move || {
+                    done_tx.send(()).unwrap();
+                }),
+            )
+            .unwrap();
+        cancelled.store(true, Ordering::Release);
+        queue.cancel_queued();
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        completed.expect("queued cancellation waited for active operation");
+    }
+}
