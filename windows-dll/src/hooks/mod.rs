@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Networking::WinSock::*,
     System::{IO::*, LibraryLoader::*, Threading::*},
 };
-use winsocks5_core::{Address, Socks5Client};
+use winsocks5_core::{Address, Credentials, Socks5Client};
 mod completion;
 mod ready;
 mod tcp;
@@ -33,6 +33,7 @@ struct Config {
     proxy: SocketAddr,
     timeout: Duration,
     client: Socks5Client,
+    credentials: Option<Credentials>,
 }
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static INSTALL: OnceLock<i32> = OnceLock::new();
@@ -312,7 +313,7 @@ fn install(cfg: Config) -> Result<()> {
     if unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            winsocks5_install_ipv4 as *const u16,
+            winsocks5_install_from_env as *const u16,
             &mut module,
         )
     } == 0
@@ -354,29 +355,148 @@ fn install(cfg: Config) -> Result<()> {
     unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)?;
     CONFIG.set(cfg).map_err(|_| WSAEALREADY)
 }
-#[unsafe(no_mangle)]
-pub extern "system" fn winsocks5_install_ipv4(ip: u32, port: u16, timeout_ms: u32) -> i32 {
-    if ip == 0 || port == 0 || timeout_ms == 0 {
+fn install_config(proxy: SocketAddr, timeout: Duration, credentials: Option<Credentials>) -> i32 {
+    if proxy.ip().is_unspecified() || proxy.port() == 0 || timeout.is_zero() {
         return WSAEINVAL;
     }
-    let proxy = SocketAddr::from((Ipv4Addr::from(ip), port));
-    let timeout = Duration::from_millis(timeout_ms as u64);
+    let client = match Socks5Client::new(proxy, timeout, credentials.clone()) {
+        Ok(client) => client,
+        Err(_) => return WSAEINVAL,
+    };
     let status = std::panic::catch_unwind(|| {
         *INSTALL.get_or_init(|| {
-            let client = Socks5Client::new(proxy, timeout, None).unwrap();
             install(Config {
                 proxy,
                 timeout,
                 client,
+                credentials: credentials.clone(),
             })
             .err()
             .unwrap_or(0)
         })
     })
     .unwrap_or(WSAENOBUFS);
-    if status == 0 && (config().proxy != proxy || config().timeout != timeout) {
+    if status == 0
+        && (config().proxy != proxy
+            || config().timeout != timeout
+            || config().credentials != credentials)
+    {
         WSAEALREADY
     } else {
         status
+    }
+}
+
+fn parse_environment(
+    values: [Option<String>; 5],
+) -> Result<(SocketAddr, Duration, Option<Credentials>)> {
+    let [address, port, timeout, username, password] = values;
+    let address: Ipv4Addr = address
+        .as_deref()
+        .unwrap_or("127.0.0.1")
+        .parse()
+        .map_err(|_| WSAEINVAL)?;
+    let port: u16 = port
+        .as_deref()
+        .unwrap_or("12334")
+        .parse()
+        .map_err(|_| WSAEINVAL)?;
+    let seconds: u32 = timeout
+        .as_deref()
+        .unwrap_or("30")
+        .parse()
+        .map_err(|_| WSAEINVAL)?;
+    let millis = seconds
+        .checked_mul(1000)
+        .filter(|n| *n != 0)
+        .ok_or(WSAEINVAL)?;
+    let username = username.unwrap_or_default().into_bytes();
+    let password = password.unwrap_or_default().into_bytes();
+    let credentials = if username.is_empty() && password.is_empty() {
+        None
+    } else if username.is_empty()
+        || password.is_empty()
+        || username.len() > 255
+        || password.len() > 255
+    {
+        return Err(WSAEINVAL);
+    } else {
+        Some(Credentials { username, password })
+    };
+    if address.is_unspecified() || port == 0 {
+        return Err(WSAEINVAL);
+    }
+    Ok((
+        SocketAddr::from((address, port)),
+        Duration::from_millis(millis as u64),
+        credentials,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn winsocks5_install_from_env() -> i32 {
+    std::panic::catch_unwind(|| {
+        let mut values: [Option<String>; 5] = Default::default();
+        for (slot, name) in values.iter_mut().zip([
+            "SOCKS5_PROXY_ADDRESS",
+            "SOCKS5_PROXY_PORT",
+            "SOCKS5_PROXY_TIMEOUT",
+            "SOCKS5_PROXY_LOGIN",
+            "SOCKS5_PROXY_PASSWORD",
+        ]) {
+            *slot = match std::env::var(name) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => return WSAEINVAL,
+            };
+        }
+        match parse_environment(values) {
+            Ok((proxy, timeout, credentials)) => install_config(proxy, timeout, credentials),
+            Err(e) => e,
+        }
+    })
+    .unwrap_or(WSAENOBUFS)
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn environment_defaults_validation_and_timeout_units() {
+        let (proxy, timeout, auth) = parse_environment([None, None, None, None, None]).unwrap();
+        assert_eq!(proxy, "127.0.0.1:12334".parse().unwrap());
+        assert_eq!(timeout, Duration::from_secs(30));
+        assert!(auth.is_none());
+        let values = || {
+            [
+                Some("127.0.0.1".into()),
+                Some("19081".into()),
+                Some("5".into()),
+                Some("user".into()),
+                Some("pass".into()),
+            ]
+        };
+        let (_, timeout, auth) = parse_environment(values()).unwrap();
+        assert_eq!(timeout, Duration::from_secs(5));
+        assert_eq!(auth.unwrap().username, b"user");
+        for (index, bad) in [
+            (0, "bad"),
+            (0, "0.0.0.0"),
+            (1, "0"),
+            (1, "65536"),
+            (2, "0"),
+            (2, "4294968"),
+            (2, "bad"),
+            (3, ""),
+            (4, ""),
+        ] {
+            let mut input = values();
+            input[index] = Some(bad.into());
+            assert!(matches!(parse_environment(input), Err(WSAEINVAL)));
+        }
+        let mut input = values();
+        input[3] = Some("x".repeat(256));
+        assert!(matches!(parse_environment(input), Err(WSAEINVAL)));
     }
 }

@@ -1,5 +1,5 @@
 mod hooks;
-pub use hooks::winsocks5_install_ipv4;
+pub use hooks::winsocks5_install_from_env;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::io::IntoRawSocket;
 use std::time::Duration;

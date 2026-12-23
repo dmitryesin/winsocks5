@@ -8,7 +8,7 @@ pub enum Address {
     Domain(String, u16),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: Vec<u8>,
     pub password: Vec<u8>,

@@ -196,7 +196,7 @@ fn run(
     };
     let mut negotiate = || -> io::Result<()> {
         transport.connect(proxy)?;
-        let client = Socks5Client::new(proxy, timeout, None)?;
+        let client = Socks5Client::new(proxy, timeout, config().credentials.clone())?;
         client.negotiate_transport(stream.peer_addr()?, &mut transport, &Address::Ip(addr))?;
         transport.write_all(initial)
     };
