@@ -1,0 +1,360 @@
+use minhook::MinHook;
+use socket2::{SockAddr, SockRef, Socket};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    ffi::c_void,
+    io,
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::windows::io::{AsRawSocket, BorrowedSocket},
+    ptr::{self, null_mut},
+    sync::{
+        Arc, Condvar, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Networking::WinSock::*,
+    System::{IO::*, LibraryLoader::*, Threading::*},
+};
+use winsock_socks5_router_core::{Address, Socks5Client};
+mod completion;
+mod ready;
+mod tcp;
+mod udp;
+
+type Result<T> = std::result::Result<T, i32>;
+type Callback = LPWSAOVERLAPPED_COMPLETION_ROUTINE;
+
+struct Config {
+    proxy: SocketAddr,
+    timeout: Duration,
+    client: Socks5Client,
+}
+static CONFIG: OnceLock<Config> = OnceLock::new();
+static INSTALL: OnceLock<i32> = OnceLock::new();
+fn config() -> &'static Config {
+    CONFIG.get().unwrap()
+}
+
+#[derive(Default, Clone, Copy)]
+enum Phase {
+    #[default]
+    Idle,
+    Pending,
+    Connected(SocketAddr),
+    Failed(i32),
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    nonblocking: bool,
+    phase: Phase,
+    notification: ready::Notification,
+    events: i32,
+    error: i32,
+    udp: Arc<udp::Session>,
+    port: Option<(usize, usize)>,
+    pending: HashMap<usize, Arc<AtomicBool>>,
+    completed: Arc<Condvar>,
+}
+type Entry = Arc<Mutex<State>>;
+static SOCKETS: LazyLock<Mutex<HashMap<SOCKET, Entry>>> = LazyLock::new(Default::default);
+fn state(s: SOCKET) -> Entry {
+    SOCKETS.lock().unwrap().entry(s).or_default().clone()
+}
+fn lookup(s: SOCKET) -> Option<Entry> {
+    SOCKETS.lock().unwrap().get(&s).cloned()
+}
+fn phase(s: SOCKET) -> Phase {
+    lookup(s)
+        .map(|v| v.lock().unwrap().phase)
+        .unwrap_or_default()
+}
+
+thread_local! { static INSIDE: Cell<bool> = const { Cell::new(false) }; }
+pub(super) fn internal<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INSIDE.set(self.0);
+        }
+    }
+    let _reset = Reset(INSIDE.replace(true));
+    f()
+}
+fn last() -> i32 {
+    unsafe { WSAGetLastError() }
+}
+fn fail(error: i32) -> i32 {
+    unsafe { WSASetLastError(error) };
+    SOCKET_ERROR
+}
+fn error(e: io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(match e.kind() {
+        io::ErrorKind::TimedOut => WSAETIMEDOUT,
+        io::ErrorKind::PermissionDenied => WSAEACCES,
+        io::ErrorKind::HostUnreachable => WSAEHOSTUNREACH,
+        io::ErrorKind::NetworkUnreachable => WSAENETUNREACH,
+        io::ErrorKind::InvalidInput => WSAEINVAL,
+        io::ErrorKind::UnexpectedEof => WSAECONNRESET,
+        _ => WSAECONNREFUSED,
+    })
+}
+
+fn duplicate(s: SOCKET) -> Result<Socket> {
+    let borrowed = unsafe { BorrowedSocket::borrow_raw(s as _) };
+    SockRef::from(&borrowed).try_clone().map_err(error)
+}
+
+fn kind(s: SOCKET) -> i32 {
+    let mut value = 0i32;
+    unsafe {
+        getsockopt(
+            s,
+            SOL_SOCKET,
+            SO_TYPE,
+            (&mut value as *mut i32).cast(),
+            &mut 4,
+        )
+    };
+    value
+}
+fn address(ptr: *const SOCKADDR, len: i32) -> Option<SocketAddr> {
+    if ptr.is_null() || len < 2 {
+        return None;
+    }
+    let n = match unsafe { ptr.cast::<u16>().read_unaligned() } {
+        AF_INET => size_of::<SOCKADDR_IN>(),
+        AF_INET6 => size_of::<SOCKADDR_IN6>(),
+        _ => return None,
+    };
+    if len < n as i32 {
+        return None;
+    }
+    let mut storage = socket2::SockAddrStorage::zeroed();
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr.cast::<u8>(),
+            (&mut storage as *mut socket2::SockAddrStorage).cast(),
+            n,
+        );
+        SockAddr::new(storage, n as _).as_socket()
+    }
+}
+fn put_address(addr: SocketAddr, out: *mut SOCKADDR, len: *mut i32) -> Result<()> {
+    let addr = SockAddr::from(addr);
+    unsafe {
+        if out.is_null() || len.is_null() || *len < addr.len() {
+            return Err(WSAEFAULT);
+        }
+        ptr::copy_nonoverlapping(addr.as_ptr().cast::<u8>(), out.cast(), addr.len() as usize);
+        *len = addr.len();
+    }
+    Ok(())
+}
+fn direct(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    ip.is_loopback() || ip.is_unspecified() || addr == config().proxy
+}
+fn proxy_for(addr: SocketAddr) -> SocketAddr {
+    let proxy = config().proxy;
+    if addr.is_ipv6() {
+        SocketAddr::new(
+            (match proxy.ip() {
+                std::net::IpAddr::V4(ip) => ip,
+                _ => unreachable!(),
+            })
+            .to_ipv6_mapped()
+            .into(),
+            proxy.port(),
+        )
+    } else {
+        proxy
+    }
+}
+
+fn close(s: SOCKET) -> i32 {
+    let mut sockets = SOCKETS.lock().unwrap();
+    let rc = unsafe { closesocket(s) };
+    let saved = last();
+    if rc == 0 {
+        let old = sockets.remove(&s);
+        drop(sockets);
+        if let Some(old) = old {
+            let mut st = old.lock().unwrap();
+            st.closed = true;
+            for op in st.pending.values() {
+                op.store(true, Ordering::Release)
+            }
+            st.udp.closed.store(true, Ordering::Release);
+        }
+    }
+    unsafe { WSASetLastError(saved) };
+    rc
+}
+
+fn peer(s: SOCKET, out: *mut SOCKADDR, len: *mut i32) -> i32 {
+    match phase(s) {
+        Phase::Connected(addr) => put_address(addr, out, len).map_or_else(fail, |_| 0),
+        Phase::Pending | Phase::Failed(_) => fail(WSAENOTCONN),
+        Phase::Idle => unsafe { getpeername(s, out, len) },
+    }
+}
+
+fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
+    if matches!(phase(s), Phase::Pending) {
+        return fail(WSAEALREADY);
+    }
+    let Some(addr) = address(ptr, len).filter(|a| !direct(*a)) else {
+        let rc = unsafe { connect(s, ptr, len) };
+        if rc == 0
+            && let Some(st) = lookup(s)
+        {
+            st.lock().unwrap().phase = Phase::Idle
+        }
+        return rc;
+    };
+    if addr.port() == 0 {
+        return fail(WSAEINVAL);
+    }
+    match kind(s) {
+        SOCK_STREAM => tcp::start(s, addr, None, Vec::new()).map_or_else(fail, |_| 0),
+        SOCK_DGRAM => udp::connect_peer(s, addr).map_or_else(fail, |_| 0),
+        _ => unsafe { connect(s, ptr, len) },
+    }
+}
+
+fn wsa_connect(
+    s: SOCKET,
+    p: *const SOCKADDR,
+    n: i32,
+    a: *const WSABUF,
+    b: *mut WSABUF,
+    c: *const QOS,
+    d: *const QOS,
+) -> i32 {
+    if !a.is_null() || !b.is_null() || !c.is_null() || !d.is_null() {
+        if address(p, n).is_none_or(direct) {
+            return unsafe { WSAConnect(s, p, n, a, b, c, d) };
+        }
+        return fail(WSAEOPNOTSUPP);
+    }
+    route(s, p, n)
+}
+macro_rules! hook {
+    ($list:ident,$target:expr,$handler:path,($($arg:ident:$ty:ty),*) -> $ret:ty) => {{
+        type Api = unsafe extern "system" fn($($ty),*) -> $ret;
+        static ORIGINAL: OnceLock<Api> = OnceLock::new();
+        unsafe extern "system" fn detour($($arg:$ty),*) -> $ret {
+            if INSIDE.get() || CONFIG.get().is_none() {
+                return unsafe { ORIGINAL.get().unwrap()($($arg),*) }
+            }
+            internal(|| $handler($($arg),*))
+        }
+        let api: Api = $target;
+        let target = api as *mut c_void;
+        let trampoline = unsafe { MinHook::create_hook(target,detour as *mut c_void) }
+            .map_err(|_| WSAEOPNOTSUPP)?;
+        ORIGINAL.set(unsafe { std::mem::transmute::<*mut c_void,Api>(trampoline) }).unwrap();
+        $list.push(target);
+    }};
+}
+
+fn install(cfg: Config) -> Result<()> {
+    let probe = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(error)?;
+    let mut ex: LPFN_CONNECTEX = None;
+    let rc = unsafe {
+        WSAIoctl(
+            probe.as_raw_socket() as _,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&WSAID_CONNECTEX as *const windows_sys::core::GUID).cast(),
+            16,
+            (&mut ex as *mut LPFN_CONNECTEX).cast(),
+            size_of::<LPFN_CONNECTEX>() as u32,
+            &mut 0,
+            null_mut(),
+            None,
+        )
+    };
+    if rc != 0 {
+        return Err(last());
+    }
+    let ex = ex.ok_or(WSAEOPNOTSUPP)?;
+    tcp::CONNECT_EX.set(ex).unwrap();
+    let mut module = null_mut();
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            winsock_socks5_router_install_ipv4 as *const u16,
+            &mut module,
+        )
+    } == 0
+    {
+        return Err(WSAEFAULT);
+    }
+    let mut list = Vec::new();
+    hook!(list,connect,route,(s:SOCKET,p:*const SOCKADDR,n:i32)->i32);
+    hook!(list,WSAConnect,wsa_connect,(s:SOCKET,p:*const SOCKADDR,n:i32,a:*const WSABUF,b:*mut WSABUF,c:*const QOS,d:*const QOS)->i32);
+    hook!(list,ex,tcp::connect_ex,(s:SOCKET,p:*const SOCKADDR,n:i32,data:*const c_void,size:u32,sent:*mut u32,ov:*mut OVERLAPPED)->i32);
+    hook!(list,closesocket,close,(s:SOCKET)->i32);
+    hook!(list,getpeername,peer,(s:SOCKET,p:*mut SOCKADDR,n:*mut i32)->i32);
+    hook!(list,ioctlsocket,ready::ioctl,(s:SOCKET,cmd:i32,arg:*mut u32)->i32);
+    hook!(list,WSAIoctl,ready::wsa_ioctl,(s:SOCKET,cmd:u32,input:*const c_void,size:u32,out:*mut c_void,len:u32,count:*mut u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
+    hook!(list,WSAGetOverlappedResult,completion::get_result,(s:SOCKET,ov:*const OVERLAPPED,count:*mut u32,wait:i32,flags:*mut u32)->i32);
+    hook!(list,WSAEventSelect,ready::event,(s:SOCKET,h:WSAEVENT,mask:i32)->i32);
+    hook!(list,WSAAsyncSelect,ready::window,(s:SOCKET,h:HWND,msg:u32,mask:i32)->i32);
+    hook!(list,WSAEnumNetworkEvents,ready::enumerate,(s:SOCKET,h:WSAEVENT,out:*mut WSANETWORKEVENTS)->i32);
+    hook!(list,select,ready::select_sets,(n:i32,r:*mut FD_SET,w:*mut FD_SET,x:*mut FD_SET,t:*const TIMEVAL)->i32);
+    hook!(list,WSAPoll,ready::poll,(fds:*mut WSAPOLLFD,n:u32,t:i32)->i32);
+    hook!(list,getsockopt,ready::option,(s:SOCKET,level:i32,name:i32,out:*mut u8,len:*mut i32)->i32);
+    hook!(list,sendto,udp::send_to,(s:SOCKET,p:*const u8,n:i32,f:i32,to:*const SOCKADDR,l:i32)->i32);
+    hook!(list,send,udp::send_data,(s:SOCKET,p:*const u8,n:i32,f:i32)->i32);
+    hook!(list,recvfrom,udp::recv_from,(s:SOCKET,p:*mut u8,n:i32,f:i32,from:*mut SOCKADDR,l:*mut i32)->i32);
+    hook!(list,recv,udp::receive,(s:SOCKET,p:*mut u8,n:i32,f:i32)->i32);
+    hook!(list,WSASendTo,udp::wsa_send_to,(s:SOCKET,p:*const WSABUF,n:u32,sent:*mut u32,f:u32,to:*const SOCKADDR,l:i32,ov:*mut OVERLAPPED,cb:Callback)->i32);
+    hook!(list,WSASend,udp::wsa_send,(s:SOCKET,p:*const WSABUF,n:u32,sent:*mut u32,f:u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
+    hook!(list,WSARecvFrom,udp::wsa_recv_from,(s:SOCKET,p:*const WSABUF,n:u32,read:*mut u32,f:*mut u32,from:*mut SOCKADDR,l:*mut i32,ov:*mut OVERLAPPED,cb:Callback)->i32);
+    hook!(list,WSARecv,udp::wsa_recv,(s:SOCKET,p:*const WSABUF,n:u32,read:*mut u32,f:*mut u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
+    hook!(list,CreateIoCompletionPort,completion::associate,(file:HANDLE,port:HANDLE,key:usize,threads:u32)->HANDLE);
+    hook!(list,CancelIoEx,completion::cancel,(file:HANDLE,ov:*const OVERLAPPED)->i32);
+    for &p in &list {
+        unsafe { MinHook::queue_enable_hook(p) }.map_err(|_| WSAEOPNOTSUPP)?
+    }
+    unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)?;
+    CONFIG.set(cfg).map_err(|_| WSAEALREADY)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn winsock_socks5_router_install_ipv4(
+    ip: u32,
+    port: u16,
+    timeout_ms: u32,
+) -> i32 {
+    if ip == 0 || port == 0 || timeout_ms == 0 {
+        return WSAEINVAL;
+    }
+    let proxy = SocketAddr::from((Ipv4Addr::from(ip), port));
+    let timeout = Duration::from_millis(timeout_ms as u64);
+    let status = std::panic::catch_unwind(|| {
+        *INSTALL.get_or_init(|| {
+            let client = Socks5Client::new(proxy, timeout, None).unwrap();
+            install(Config {
+                proxy,
+                timeout,
+                client,
+            })
+            .err()
+            .unwrap_or(0)
+        })
+    })
+    .unwrap_or(WSAENOBUFS);
+    if status == 0 && (config().proxy != proxy || config().timeout != timeout) {
+        WSAEALREADY
+    } else {
+        status
+    }
+}

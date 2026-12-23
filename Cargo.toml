@@ -1,0 +1,7 @@
+[package]
+name = "winsock-socks5-router-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "winsock_socks5_router_core"

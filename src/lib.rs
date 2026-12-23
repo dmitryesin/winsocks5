@@ -1,0 +1,475 @@
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Address {
+    Ip(SocketAddr),
+    Domain(String, u16),
+}
+
+#[derive(Clone)]
+pub struct Credentials {
+    pub username: Vec<u8>,
+    pub password: Vec<u8>,
+}
+
+pub struct Socks5Client {
+    proxy: SocketAddr,
+    timeout: Duration,
+    credentials: Option<Credentials>,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl Socks5Client {
+    pub fn new(
+        proxy: SocketAddr,
+        timeout: Duration,
+        credentials: Option<Credentials>,
+    ) -> io::Result<Self> {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "timeout must be positive",
+            ));
+        }
+        if let Some(ref c) = credentials
+            && (c.username.is_empty()
+                || c.username.len() > 255
+                || c.password.is_empty()
+                || c.password.len() > 255)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credentials must be 1..=255 bytes",
+            ));
+        }
+        Ok(Self {
+            proxy,
+            timeout,
+            credentials,
+        })
+    }
+
+    fn open(&self) -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect_timeout(&self.proxy, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        self.authenticate(&mut stream)?;
+        Ok(stream)
+    }
+
+    fn authenticate(&self, stream: &mut (impl Read + Write)) -> io::Result<()> {
+        let method = if self.credentials.is_some() { 2 } else { 0 };
+        stream.write_all(&[5, 1, method])?;
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply)?;
+        if reply != [5, method] {
+            return Err(invalid("SOCKS5 authentication method rejected"));
+        }
+        if let Some(c) = &self.credentials {
+            let mut auth = Vec::with_capacity(3 + c.username.len() + c.password.len());
+            auth.extend_from_slice(&[1, c.username.len() as u8]);
+            auth.extend_from_slice(&c.username);
+            auth.push(c.password.len() as u8);
+            auth.extend_from_slice(&c.password);
+            stream.write_all(&auth)?;
+            stream.read_exact(&mut reply)?;
+            if reply != [1, 0] {
+                return Err(invalid("SOCKS5 authentication failed"));
+            }
+        }
+        Ok(())
+    }
+    pub fn negotiate_connected(
+        &self,
+        stream: &mut TcpStream,
+        destination: &Address,
+    ) -> io::Result<()> {
+        self.negotiate_transport(stream.peer_addr()?, stream, destination)
+    }
+    pub fn negotiate_transport(
+        &self,
+        peer: SocketAddr,
+        stream: &mut (impl Read + Write),
+        destination: &Address,
+    ) -> io::Result<()> {
+        validate_destination(destination)?;
+        if peer != self.proxy {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stream is not connected to configured proxy",
+            ));
+        }
+        self.authenticate(stream)?;
+        request(stream, 1, destination)?;
+        Ok(())
+    }
+
+    pub fn connect(&self, destination: &Address) -> io::Result<TcpStream> {
+        validate_destination(destination)?;
+        let mut stream = self.open()?;
+        request(&mut stream, 1, destination)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok(stream)
+    }
+
+    pub fn associate_udp(&self) -> io::Result<UdpAssociation> {
+        let (control, relay) = self.udp_relay()?;
+        let local = if relay.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(local)?;
+        socket.connect(relay)?;
+        Ok(UdpAssociation {
+            _control: control,
+            socket,
+        })
+    }
+    pub fn udp_relay(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        let mut control = self.open()?;
+        let bind = Address::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let relay = request(&mut control, 3, &bind)?;
+        let mut relay = match relay {
+            Address::Ip(a) => a,
+            Address::Domain(host, port) => (host.as_str(), port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| invalid("relay name has no addresses"))?,
+        };
+        if relay.port() == 0 {
+            return Err(invalid("relay port is zero"));
+        }
+        if relay.ip().is_unspecified() {
+            relay.set_ip(self.proxy.ip());
+        }
+        Ok((control, relay))
+    }
+}
+
+fn validate_destination(address: &Address) -> io::Result<()> {
+    let port = match address {
+        Address::Ip(a) => a.port(),
+        Address::Domain(_, p) => *p,
+    };
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination port is zero",
+        ));
+    }
+    let mut sink = Vec::new();
+    encode_address(address, &mut sink)
+}
+
+fn encode_address(address: &Address, output: &mut Vec<u8>) -> io::Result<()> {
+    let port = match address {
+        Address::Ip(SocketAddr::V4(a)) => {
+            output.push(1);
+            output.extend_from_slice(&a.ip().octets());
+            a.port()
+        }
+        Address::Ip(SocketAddr::V6(a)) => {
+            if a.scope_id() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "IPv6 scope ID unsupported",
+                ));
+            }
+            output.push(4);
+            output.extend_from_slice(&a.ip().octets());
+            a.port()
+        }
+        Address::Domain(host, port) => {
+            if host.is_empty() || host.len() > 255 || !host.is_ascii() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "domain must be 1..=255 ASCII bytes",
+                ));
+            }
+            output.extend_from_slice(&[3, host.len() as u8]);
+            output.extend_from_slice(host.as_bytes());
+            *port
+        }
+    };
+    output.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+fn read_address<R: Read>(reader: &mut R) -> io::Result<Address> {
+    let mut kind = [0; 1];
+    reader.read_exact(&mut kind)?;
+    let address = match kind[0] {
+        1 => {
+            let mut b = [0; 4];
+            reader.read_exact(&mut b)?;
+            IpAddr::from(b)
+        }
+        4 => {
+            let mut b = [0; 16];
+            reader.read_exact(&mut b)?;
+            IpAddr::from(b)
+        }
+        3 => {
+            let mut n = [0];
+            reader.read_exact(&mut n)?;
+            if n[0] == 0 {
+                return Err(invalid("empty domain"));
+            }
+            let mut b = vec![0; n[0] as usize];
+            reader.read_exact(&mut b)?;
+            if !b.is_ascii() {
+                return Err(invalid("non-ASCII domain"));
+            }
+            let host = String::from_utf8(b).map_err(|_| invalid("invalid domain"))?;
+            let mut port = [0; 2];
+            reader.read_exact(&mut port)?;
+            return Ok(Address::Domain(host, u16::from_be_bytes(port)));
+        }
+        _ => return Err(invalid("unknown SOCKS5 address type")),
+    };
+    let mut port = [0; 2];
+    reader.read_exact(&mut port)?;
+    Ok(Address::Ip(SocketAddr::new(
+        address,
+        u16::from_be_bytes(port),
+    )))
+}
+
+fn request(
+    stream: &mut (impl Read + Write),
+    command: u8,
+    destination: &Address,
+) -> io::Result<Address> {
+    let mut data = vec![5, command, 0];
+    encode_address(destination, &mut data)?;
+    stream.write_all(&data)?;
+    let mut header = [0; 3];
+    stream.read_exact(&mut header)?;
+    if header[0] != 5 || header[2] != 0 {
+        return Err(invalid("invalid SOCKS5 response"));
+    }
+    if header[1] != 0 {
+        let kind = match header[1] {
+            2 => io::ErrorKind::PermissionDenied,
+            3 => io::ErrorKind::NetworkUnreachable,
+            4 => io::ErrorKind::HostUnreachable,
+            5 => io::ErrorKind::ConnectionRefused,
+            6 => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(
+            kind,
+            format!("SOCKS5 request failed: {}", header[1]),
+        ));
+    }
+    read_address(stream)
+}
+
+pub struct UdpAssociation {
+    _control: TcpStream,
+    socket: UdpSocket,
+}
+pub fn encode_udp(payload: &[u8], destination: &Address) -> io::Result<Vec<u8>> {
+    validate_destination(destination)?;
+    let mut packet = vec![0, 0, 0];
+    encode_address(destination, &mut packet)?;
+    if packet.len() + payload.len() > 65507 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP packet too large",
+        ));
+    }
+    packet.extend_from_slice(payload);
+    Ok(packet)
+}
+pub fn decode_udp(packet: &[u8]) -> io::Result<(&[u8], Address)> {
+    if packet.len() < 4 || packet[..3] != [0, 0, 0] {
+        return Err(invalid("invalid or fragmented SOCKS5 UDP datagram"));
+    }
+    let mut cursor = io::Cursor::new(&packet[3..]);
+    let source = read_address(&mut cursor)?;
+    let offset = 3 + cursor.position() as usize;
+    Ok((&packet[offset..], source))
+}
+
+impl UdpAssociation {
+    pub fn send_to(&self, payload: &[u8], destination: &Address) -> io::Result<usize> {
+        let packet = encode_udp(payload, destination)?;
+        let sent = self.socket.send(&packet)?;
+        if sent != packet.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial UDP datagram",
+            ));
+        }
+        Ok(payload.len())
+    }
+    pub fn receive(&self) -> io::Result<(Vec<u8>, Address)> {
+        let mut packet = vec![0; 65535];
+        let count = self.socket.recv(&mut packet)?;
+        let (body, source) = decode_udp(&packet[..count])?;
+        Ok((body.to_vec(), source))
+    }
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn udp_codec_checks_boundaries() {
+        let v6 = Address::Ip("[2001:db8::1]:53".parse().unwrap());
+        let mut encoded = encode_udp(&[], &v6).unwrap();
+        assert_eq!(decode_udp(&encoded).unwrap(), (&[][..], v6.clone()));
+        for n in 0..encoded.len() {
+            assert!(decode_udp(&encoded[..n]).is_err());
+        }
+        encoded[2] = 1;
+        assert!(decode_udp(&encoded).is_err());
+        assert!(encode_udp(&vec![0; 65507 - 22], &v6).is_ok());
+        assert!(encode_udp(&vec![0; 65507 - 21], &v6).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn negotiate_existing_socket_without_replacing_it() -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            let mut hello = [0; 3];
+            client.read_exact(&mut hello)?;
+            assert_eq!(hello, [5, 1, 0]);
+            client.write_all(&[5, 0])?;
+            let mut req = [0; 10];
+            client.read_exact(&mut req)?;
+            assert_eq!(req, [5, 1, 0, 1, 1, 2, 3, 4, 1, 187]);
+            client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1, 42])
+        });
+        let client = Socks5Client::new(proxy, Duration::from_secs(3), None)?;
+        let mut stream = TcpStream::connect(proxy)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let original = stream.as_raw_socket();
+        client.negotiate_connected(&mut stream, &Address::Ip("1.2.3.4:443".parse().unwrap()))?;
+        assert_eq!(original, stream.as_raw_socket());
+        let mut payload = [0];
+        stream.read_exact(&mut payload)?;
+        assert_eq!(payload, [42]);
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_connect_response_and_payload() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            let mut hello = [0; 3];
+            client.read_exact(&mut hello)?;
+            assert_eq!(hello, [5, 1, 0]);
+            client.write_all(&[5])?;
+            client.write_all(&[0])?;
+            let mut req = [0; 10];
+            client.read_exact(&mut req)?;
+            assert_eq!(req, [5, 1, 0, 1, 1, 2, 3, 4, 1, 187]);
+            for b in [5, 0, 0, 1, 127, 0, 0, 1, 0, 1] {
+                client.write_all(&[b])?;
+            }
+            client.write_all(&[42])
+        });
+        let core = Socks5Client::new(proxy, Duration::from_secs(3), None)?;
+        let mut stream = core.connect(&Address::Ip("1.2.3.4:443".parse().unwrap()))?;
+        let mut payload = [0; 1];
+        stream.read_exact(&mut payload)?;
+        assert_eq!(payload, [42]);
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_authentication_does_not_send_connect() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            client.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut hello = [0; 3];
+            client.read_exact(&mut hello)?;
+            assert_eq!(hello, [5, 1, 2]);
+            client.write_all(&[5, 2])?;
+            let mut auth = [0; 5];
+            client.read_exact(&mut auth)?;
+            assert_eq!(auth, [1, 1, b'u', 1, b'p']);
+            client.write_all(&[1, 1])?;
+            let mut extra = [0; 1];
+            assert_eq!(client.read(&mut extra)?, 0);
+            Ok(())
+        });
+        let creds = Credentials {
+            username: b"u".to_vec(),
+            password: b"p".to_vec(),
+        };
+        let client = Socks5Client::new(proxy, Duration::from_secs(3), Some(creds))?;
+        assert!(
+            client
+                .connect(&Address::Ip("1.2.3.4:443".parse().unwrap()))
+                .is_err()
+        );
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn udp_round_trip() -> io::Result<()> {
+        let relay = UdpSocket::bind("127.0.0.1:0")?;
+        relay.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let port = relay.local_addr()?.port();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut control, _) = listener.accept()?;
+            control.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut hello = [0; 3];
+            control.read_exact(&mut hello)?;
+            assert_eq!(hello, [5, 1, 0]);
+            control.write_all(&[5, 0])?;
+            let mut req = [0; 10];
+            control.read_exact(&mut req)?;
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let [hi, lo] = port.to_be_bytes();
+            control.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, hi, lo])?;
+            let mut data = [0; 128];
+            let (n, from) = relay.recv_from(&mut data)?;
+            assert_eq!(&data[..n], &[0, 0, 0, 1, 1, 2, 3, 4, 0, 53, 42]);
+            relay.send_to(&[0, 0, 0, 1, 1, 2, 3, 4, 0, 53, 99], from)?;
+            let mut end = [0];
+            assert_eq!(control.read(&mut end)?, 0);
+            Ok(())
+        });
+        let association =
+            Socks5Client::new(proxy, Duration::from_secs(3), None)?.associate_udp()?;
+        association.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let dest = Address::Ip("1.2.3.4:53".parse().unwrap());
+        assert_eq!(association.send_to(&[42], &dest)?, 1);
+        let (body, sender) = association.receive()?;
+        assert_eq!(body, [99]);
+        assert_eq!(sender, dest);
+        drop(association);
+        server.join().unwrap()?;
+        Ok(())
+    }
+}
