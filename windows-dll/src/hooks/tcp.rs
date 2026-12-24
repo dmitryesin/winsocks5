@@ -45,8 +45,7 @@ pub(super) fn connect_ex(
     } else {
         unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
     };
-    let result =
-        Operation::new(&state(s), ov, None).and_then(|op| start(s, addr, Some(op), initial));
+    let result = start(s, addr, ov, initial);
     if let Err(e) = result {
         fail(e);
         return 0;
@@ -54,26 +53,41 @@ pub(super) fn connect_ex(
     1
 }
 
+fn check_phase(st: &State) -> Result<()> {
+    if st.closed {
+        return Err(WSA_OPERATION_ABORTED);
+    }
+    match st.phase {
+        Phase::Pending => Err(WSAEALREADY),
+        Phase::Connected(_) => Err(WSAEISCONN),
+        Phase::Failed(e) => Err(e),
+        Phase::Idle => Ok(()),
+    }
+}
+
 pub(super) fn start(
     s: SOCKET,
     addr: SocketAddr,
-    op: Option<Operation>,
+    ov: *mut OVERLAPPED,
     initial: Vec<u8>,
 ) -> Result<()> {
-    let entry = state(s);
+    let mut sockets = SOCKETS.lock().unwrap();
+    let entry = entry_locked(&mut sockets, s)?;
     let socket = duplicate(s)?;
+    check_phase(&entry.lock().unwrap())?;
+    let op = if ov.is_null() {
+        None
+    } else {
+        Some(Operation::new(&entry, ov, None)?)
+    };
     let asynchronous = {
         let mut st = entry.lock().unwrap();
-        match st.phase {
-            Phase::Pending => return Err(WSAEALREADY),
-            Phase::Connected(_) => return Err(WSAEISCONN),
-            Phase::Failed(e) => return Err(e),
-            _ => {}
-        }
+        check_phase(&st)?;
         st.notification.pause(s)?;
         st.phase = Phase::Pending;
         st.nonblocking || op.is_some()
     };
+    drop(sockets);
     if !asynchronous {
         return run(s, &entry, socket, addr, &initial, None);
     }

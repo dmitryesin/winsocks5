@@ -2,18 +2,29 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
+const SOCKS_VERSION: u8 = 5;
+const AUTH_NONE: u8 = 0;
+const AUTH_PASSWORD: u8 = 2;
+const AUTH_VERSION: u8 = 1;
+const COMMAND_CONNECT: u8 = 1;
+const COMMAND_UDP_ASSOCIATE: u8 = 3;
+const MAX_UDP_PACKET_SIZE: usize = 65_507;
+
+/// A SOCKS5 destination or source address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Address {
     Ip(SocketAddr),
     Domain(String, u16),
 }
 
+/// Username and password bytes for SOCKS5 authentication.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: Vec<u8>,
     pub password: Vec<u8>,
 }
 
+/// A SOCKS5 client with a fixed proxy, timeout, and optional credentials.
 pub struct Socks5Client {
     proxy: SocketAddr,
     timeout: Duration,
@@ -63,27 +74,32 @@ impl Socks5Client {
     }
 
     fn authenticate(&self, stream: &mut (impl Read + Write)) -> io::Result<()> {
-        let method = if self.credentials.is_some() { 2 } else { 0 };
-        stream.write_all(&[5, 1, method])?;
+        let method = if self.credentials.is_some() {
+            AUTH_PASSWORD
+        } else {
+            AUTH_NONE
+        };
+        stream.write_all(&[SOCKS_VERSION, 1, method])?;
         let mut reply = [0; 2];
         stream.read_exact(&mut reply)?;
-        if reply != [5, method] {
+        if reply != [SOCKS_VERSION, method] {
             return Err(invalid("SOCKS5 authentication method rejected"));
         }
         if let Some(c) = &self.credentials {
             let mut auth = Vec::with_capacity(3 + c.username.len() + c.password.len());
-            auth.extend_from_slice(&[1, c.username.len() as u8]);
+            auth.extend_from_slice(&[AUTH_VERSION, c.username.len() as u8]);
             auth.extend_from_slice(&c.username);
             auth.push(c.password.len() as u8);
             auth.extend_from_slice(&c.password);
             stream.write_all(&auth)?;
             stream.read_exact(&mut reply)?;
-            if reply != [1, 0] {
+            if reply != [AUTH_VERSION, 0] {
                 return Err(invalid("SOCKS5 authentication failed"));
             }
         }
         Ok(())
     }
+
     pub fn negotiate_connected(
         &self,
         stream: &mut TcpStream,
@@ -91,6 +107,7 @@ impl Socks5Client {
     ) -> io::Result<()> {
         self.negotiate_transport(stream.peer_addr()?, stream, destination)
     }
+
     pub fn negotiate_transport(
         &self,
         peer: SocketAddr,
@@ -105,14 +122,14 @@ impl Socks5Client {
             ));
         }
         self.authenticate(stream)?;
-        request(stream, 1, destination)?;
+        request(stream, COMMAND_CONNECT, destination)?;
         Ok(())
     }
 
     pub fn connect(&self, destination: &Address) -> io::Result<TcpStream> {
         validate_destination(destination)?;
         let mut stream = self.open()?;
-        request(&mut stream, 1, destination)?;
+        request(&mut stream, COMMAND_CONNECT, destination)?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         Ok(stream)
@@ -132,10 +149,11 @@ impl Socks5Client {
             socket,
         })
     }
+
     pub fn udp_relay(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let mut control = self.open()?;
         let bind = Address::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-        let relay = request(&mut control, 3, &bind)?;
+        let relay = request(&mut control, COMMAND_UDP_ASSOCIATE, &bind)?;
         let mut relay = match relay {
             Address::Ip(a) => a,
             Address::Domain(host, port) => (host.as_str(), port)
@@ -247,12 +265,12 @@ fn request(
     command: u8,
     destination: &Address,
 ) -> io::Result<Address> {
-    let mut data = vec![5, command, 0];
+    let mut data = vec![SOCKS_VERSION, command, 0];
     encode_address(destination, &mut data)?;
     stream.write_all(&data)?;
     let mut header = [0; 3];
     stream.read_exact(&mut header)?;
-    if header[0] != 5 || header[2] != 0 {
+    if header[0] != SOCKS_VERSION || header[2] != 0 {
         return Err(invalid("invalid SOCKS5 response"));
     }
     if header[1] != 0 {
@@ -272,15 +290,18 @@ fn request(
     read_address(stream)
 }
 
+/// A UDP relay socket and the control connection that keeps it alive.
 pub struct UdpAssociation {
     _control: TcpStream,
     socket: UdpSocket,
 }
+
+/// Encode a SOCKS5 UDP datagram for a destination.
 pub fn encode_udp(payload: &[u8], destination: &Address) -> io::Result<Vec<u8>> {
     validate_destination(destination)?;
     let mut packet = vec![0, 0, 0];
     encode_address(destination, &mut packet)?;
-    if packet.len() + payload.len() > 65507 {
+    if packet.len() + payload.len() > MAX_UDP_PACKET_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "UDP packet too large",
@@ -289,6 +310,8 @@ pub fn encode_udp(payload: &[u8], destination: &Address) -> io::Result<Vec<u8>> 
     packet.extend_from_slice(payload);
     Ok(packet)
 }
+
+/// Decode an unfragmented SOCKS5 UDP datagram and its source address.
 pub fn decode_udp(packet: &[u8]) -> io::Result<(&[u8], Address)> {
     if packet.len() < 4 || packet[..3] != [0, 0, 0] {
         return Err(invalid("invalid or fragmented SOCKS5 UDP datagram"));
@@ -311,12 +334,14 @@ impl UdpAssociation {
         }
         Ok(payload.len())
     }
+
     pub fn receive(&self) -> io::Result<(Vec<u8>, Address)> {
         let mut packet = vec![0; 65535];
         let count = self.socket.recv(&mut packet)?;
         let (body, source) = decode_udp(&packet[..count])?;
         Ok((body.to_vec(), source))
     }
+
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)
     }

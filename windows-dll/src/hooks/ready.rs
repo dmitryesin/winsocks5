@@ -53,9 +53,10 @@ impl Notification {
 }
 
 pub(super) fn ioctl(s: SOCKET, cmd: i32, arg: *mut u32) -> i32 {
+    let mut sockets = SOCKETS.lock().unwrap();
     if cmd == FIONBIO
         && !arg.is_null()
-        && let Some(entry) = lookup(s)
+        && let Some(entry) = sockets.get(&s).cloned()
     {
         let mut st = entry.lock().unwrap();
         if matches!(st.phase, Phase::Pending) {
@@ -67,8 +68,12 @@ pub(super) fn ioctl(s: SOCKET, cmd: i32, arg: *mut u32) -> i32 {
         }
     }
     let rc = unsafe { ioctlsocket(s, cmd, arg) };
-    if rc == 0 && cmd == FIONBIO {
-        state(s).lock().unwrap().nonblocking = unsafe { *arg != 0 };
+    if rc == 0 && cmd == FIONBIO && !arg.is_null() {
+        #[cfg(test)]
+        test_gate::reach(test_gate::READY_IOCTL);
+        if let Ok(entry) = entry_locked(&mut sockets, s) {
+            entry.lock().unwrap().nonblocking = unsafe { *arg } != 0;
+        }
     }
     rc
 }
@@ -85,26 +90,47 @@ pub(super) fn wsa_ioctl(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> i32 {
-    if cmd == FIONBIO as u32 && size >= 4 && !input.is_null() && ov.is_null() {
-        let mut value = unsafe { input.cast::<u32>().read_unaligned() };
-        let rc = ioctl(s, FIONBIO, &mut value);
-        if rc == 0 && !count.is_null() {
-            unsafe { *count = 0 }
+    if cmd == FIONBIO as u32 && size >= 4 && !input.is_null() {
+        if ov.is_null() {
+            let mut value = unsafe { input.cast::<u32>().read_unaligned() };
+            let rc = ioctl(s, FIONBIO, &mut value);
+            if rc == 0 && !count.is_null() {
+                unsafe { *count = 0 }
+            }
+            return rc;
+        }
+        let mut sockets = SOCKETS.lock().unwrap();
+        let rc = unsafe { WSAIoctl(s, cmd, input, size, out, len, count, ov, cb) };
+        if rc == 0 {
+            #[cfg(test)]
+            test_gate::reach(test_gate::WSA_IOCTL);
+            if let Ok(entry) = entry_locked(&mut sockets, s) {
+                entry.lock().unwrap().nonblocking =
+                    unsafe { input.cast::<u32>().read_unaligned() } != 0;
+            }
         }
         return rc;
     }
-    let rc = unsafe { WSAIoctl(s, cmd, input, size, out, len, count, ov, cb) };
-    if rc == 0 && cmd == FIONBIO as u32 && size >= 4 && !input.is_null() {
-        state(s).lock().unwrap().nonblocking = unsafe { input.cast::<u32>().read_unaligned() } != 0;
-    }
-    rc
+    unsafe { WSAIoctl(s, cmd, input, size, out, len, count, ov, cb) }
 }
 
 fn subscribe(s: SOCKET, what: Notification, mask: i32) -> i32 {
-    let entry = state(s);
+    let mut sockets = SOCKETS.lock().unwrap();
+    let (entry, created) = match sockets.get(&s) {
+        Some(entry) => (entry.clone(), false),
+        None => {
+            if !valid_socket(s) {
+                return fail(WSAENOTSOCK);
+            }
+            (Entry::default(), true)
+        }
+    };
     let mut st = entry.lock().unwrap();
     if !matches!(st.phase, Phase::Pending) && what.apply(s) != 0 {
         return SOCKET_ERROR;
+    }
+    if created {
+        sockets.insert(s, entry.clone());
     }
     st.events = 0;
     st.notification = if mask == 0 { Notification::None } else { what };
@@ -328,7 +354,7 @@ pub(super) fn select_sets(
 pub(super) fn writable(s: SOCKET, session: &Arc<udp::Session>) {
     if let Some(entry) = lookup(s) {
         let mut st = entry.lock().unwrap();
-        if !Arc::ptr_eq(&st.udp, session) {
+        if st.closed || !Arc::ptr_eq(&st.udp, session) {
             return;
         }
         match st.notification {
@@ -341,5 +367,95 @@ pub(super) fn writable(s: SOCKET, session: &Arc<udp::Session>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use socket2::{Domain, Type};
+    use std::os::windows::io::IntoRawSocket;
+    use std::sync::mpsc;
+
+    fn serializes_descriptor_update(
+        site: u8,
+        label: &'static str,
+        call: impl FnOnce(SOCKET, &mut OVERLAPPED) -> i32 + Send + 'static,
+    ) {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let entry = state(s).unwrap();
+        let (hook_tx, hook_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        test_gate::install(
+            site,
+            Box::new(move || {
+                hook_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }),
+        );
+        let ov = Box::into_raw(Box::new(OVERLAPPED::default()));
+        let ov_addr = ov as usize;
+        let caller = thread::spawn(move || call(s, unsafe { &mut *(ov_addr as *mut OVERLAPPED) }));
+        hook_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let lock_held = SOCKETS.try_lock().is_err();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let closer = thread::spawn(move || {
+            let rc = close(s);
+            let _ = closed_tx.send(rc);
+        });
+        let early_close = match closed_rx.recv_timeout(Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Ok(rc) => Some(rc),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(i32::MIN),
+        };
+        release_tx.send(()).unwrap();
+        let rc = caller.join().unwrap();
+        let close_result = match early_close {
+            Some(rc) => Some(rc),
+            None => closed_rx.recv_timeout(Duration::from_secs(2)).ok(),
+        };
+        closer.join().unwrap();
+        drop(unsafe { Box::from_raw(ov) });
+
+        assert!(lock_held, "{label}: update ran without SOCKETS lock");
+        assert!(
+            early_close.is_none(),
+            "{label}: close interleaved between OS call and state update"
+        );
+        assert_eq!(rc, 0, "{label}: call failed with {}", unsafe {
+            WSAGetLastError()
+        });
+        assert_eq!(close_result, Some(0), "{label}: close failed");
+        let st = entry.lock().unwrap();
+        assert!(st.nonblocking, "{label}: mode was not saved");
+        assert!(st.closed, "{label}: old socket was not marked closed");
+    }
+
+    #[test]
+    fn ioctl_state_update_serializes_close() {
+        serializes_descriptor_update(test_gate::READY_IOCTL, "ioctlsocket", |s, _ov| {
+            let mut value = 1u32;
+            ioctl(s, FIONBIO, &mut value)
+        });
+    }
+
+    #[test]
+    fn wsa_ioctl_state_update_serializes_close() {
+        serializes_descriptor_update(test_gate::WSA_IOCTL, "WSAIoctl", |s, ov| {
+            let value = 1u32;
+            let mut returned = 0u32;
+            wsa_ioctl(
+                s,
+                FIONBIO as u32,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+                ov as *mut OVERLAPPED,
+                None,
+            )
+        });
     }
 }

@@ -4,6 +4,11 @@ use completion::Operation;
 use std::collections::VecDeque;
 use winsocks5_core::{decode_udp, encode_udp};
 
+#[cfg(test)]
+const QUEUE_IDLE: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const QUEUE_IDLE: Duration = Duration::from_secs(1);
+
 struct Job {
     cancelled: Arc<AtomicBool>,
     run: Box<dyn FnOnce() + Send>,
@@ -13,6 +18,8 @@ struct Queue {
     jobs: Mutex<VecDeque<Job>>,
     available: Condvar,
     running: AtomicBool,
+    #[cfg(test)]
+    exit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Queue {
     fn submit(
@@ -21,12 +28,12 @@ impl Queue {
         run: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
         let mut queue = self.jobs.lock().unwrap();
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.running.load(Ordering::Acquire) {
             let owner = self.clone();
             thread::Builder::new()
                 .spawn(move || internal(|| owner.consume()))
                 .map_err(|_| WSAENOBUFS)?;
-            self.running.store(true, Ordering::Relaxed);
+            self.running.store(true, Ordering::Release);
         }
         queue.push_back(Job { cancelled, run });
         self.available.notify_one();
@@ -35,16 +42,27 @@ impl Queue {
     fn consume(&self) {
         loop {
             let queue = self.jobs.lock().unwrap();
-            let (mut queue, _) = self
+            let mut queue = self
                 .available
-                .wait_timeout_while(queue, Duration::from_secs(1), |q| q.is_empty())
-                .unwrap();
-            let Some(job) = queue.pop_front() else {
-                self.running.store(false, Ordering::Relaxed);
+                .wait_timeout_while(queue, QUEUE_IDLE, |q| q.is_empty())
+                .unwrap()
+                .0;
+            if queue.is_empty() {
+                #[cfg(test)]
+                {
+                    let hook = self.exit_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                // Keep the queue locked until running is cleared so submit either
+                // queues behind this worker or starts a fresh one.
+                self.running.store(false, Ordering::Release);
                 return;
-            };
+            }
+            let job = queue.pop_front().unwrap();
             drop(queue);
-            (job.run)();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)()));
         }
     }
     fn cancel_queued(&self) {
@@ -60,7 +78,7 @@ impl Queue {
         }
         drop(jobs);
         for job in cancelled {
-            (job.run)()
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)()));
         }
     }
 }
@@ -82,11 +100,17 @@ impl Session {
         self.starting.load(Ordering::Acquire) && self.relay.get().is_none()
     }
     fn open(&self) -> Result<SocketAddr> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WSA_OPERATION_ABORTED);
+        }
         let (control, relay) = self
             .relay
             .get_or_init(|| config().client.udp_relay().map_err(error))
             .as_ref()
             .map_err(|e| *e)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WSA_OPERATION_ABORTED);
+        }
         let mut fd = WSAPOLLFD {
             fd: control.as_raw_socket() as _,
             events: POLLIN,
@@ -102,10 +126,10 @@ impl Session {
         self.relay.get()?.as_ref().ok().map(|(_, addr)| *addr)
     }
 }
-fn session(s: SOCKET) -> (Arc<Session>, bool) {
-    let owner = state(s);
+fn session(s: SOCKET) -> Result<(Arc<Session>, bool)> {
+    let owner = state(s)?;
     let st = owner.lock().unwrap();
-    (st.udp.clone(), st.nonblocking)
+    Ok((st.udp.clone(), st.nonblocking))
 }
 fn gate(s: SOCKET) -> Result<Option<SocketAddr>> {
     match phase(s) {
@@ -131,7 +155,7 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
             return Err(last());
         }
     }
-    state(s).lock().unwrap().phase = Phase::Connected(addr);
+    state(s)?.lock().unwrap().phase = Phase::Connected(addr);
     Ok(())
 }
 
@@ -213,6 +237,34 @@ fn buffers(p: *const WSABUF, n: u32) -> Result<Vec<(usize, usize)>> {
     Ok(out)
 }
 
+fn schedule<T>(
+    s: SOCKET,
+    ov: *mut OVERLAPPED,
+    cb: Callback,
+    prepare: impl FnOnce(&State) -> Result<(Arc<Queue>, T)>,
+    make_job: impl FnOnce(Socket, Operation, T) -> Box<dyn FnOnce() + Send>,
+) -> Result<()>
+where
+    T: Send + 'static,
+{
+    let mut sockets = SOCKETS.lock().unwrap();
+    let entry = entry_locked(&mut sockets, s)?;
+    let (queue, data) = {
+        let st = entry.lock().unwrap();
+        prepare(&st)?
+    };
+    let socket = duplicate(s)?;
+    let op = Operation::new(&entry, ov, cb)?;
+    let cancelled = op.cancelled.clone();
+    let job = make_job(socket, op, data);
+    #[cfg(test)]
+    test_gate::reach(test_gate::UDP_SUBMIT);
+    // Keep the shared socket table locked until the job is visible to
+    // cancellation, so close/CancelIoEx cannot observe pending without a job.
+    queue.submit(cancelled, job)?;
+    Ok(())
+}
+
 fn submit_send(
     s: SOCKET,
     p: *const WSABUF,
@@ -231,32 +283,41 @@ fn submit_send(
     }
     let packet = encode_udp(&body, &Address::Ip(peer)).map_err(|_| WSAEMSGSIZE)?;
     let count = body.len();
-    let (session, nonblocking) = session(s);
     if ov.is_null() {
+        let (session, nonblocking) = session(s)?;
         transmit(s, &session, nonblocking, &packet, peer, flags, None)?;
         return Ok(count);
     }
-    let socket = duplicate(s)?;
-    let op = Operation::new(&state(s), ov, cb)?;
-    let queue = session.sends.clone();
-    queue.submit(
-        op.cancelled.clone(),
-        Box::new(move || {
-            let result = if op.cancelled.load(Ordering::Acquire) {
-                Err(WSA_OPERATION_ABORTED)
-            } else {
-                transmit(
-                    socket.as_raw_socket() as _,
-                    &session,
-                    false,
-                    &packet,
-                    peer,
-                    flags,
-                    Some(&op),
-                )
-            };
-            op.finish(result.map(|_| count), 0)
-        }),
+    schedule(
+        s,
+        ov,
+        cb,
+        |st| {
+            if st.closed {
+                return Err(WSA_OPERATION_ABORTED);
+            }
+            let session = st.udp.clone();
+            let queue = session.sends.clone();
+            Ok((queue, session))
+        },
+        move |socket, op, session| {
+            Box::new(move || {
+                let result = if op.cancelled.load(Ordering::Acquire) {
+                    Err(WSA_OPERATION_ABORTED)
+                } else {
+                    transmit(
+                        socket.as_raw_socket() as _,
+                        &session,
+                        false,
+                        &packet,
+                        peer,
+                        flags,
+                        Some(&op),
+                    )
+                };
+                op.finish(result.map(|_| count), 0)
+            })
+        },
     )?;
     Err(WSA_IO_PENDING)
 }
@@ -477,28 +538,56 @@ fn submit_receive(
     if flags.is_null() || (!from.is_null() && len.is_null()) {
         return Err(WSAEFAULT);
     }
-    let mut request = Receive {
-        session: session(s).0,
-        peer: gate(s)?,
-        buffers: buffers(p, n)?,
-        from: from as usize,
-        len: len as usize,
-        flags: unsafe { *flags },
-    };
     if ov.is_null() {
+        let (session, _) = session(s)?;
+        let peer = gate(s)?;
+        let mut request = Receive {
+            session,
+            peer,
+            buffers: buffers(p, n)?,
+            from: from as usize,
+            len: len as usize,
+            flags: unsafe { *flags },
+        };
         let result = request.read(s, None);
         unsafe { *flags = request.flags };
         return result;
     }
-    let socket = duplicate(s)?;
-    let op = Operation::new(&state(s), ov, cb)?;
-    let queue = request.session.reads.clone();
-    queue.submit(
-        op.cancelled.clone(),
-        Box::new(move || {
-            let result = request.read(socket.as_raw_socket() as _, Some(&op));
-            op.finish(result, request.flags);
-        }),
+    let from = from as usize;
+    let len = len as usize;
+    schedule(
+        s,
+        ov,
+        cb,
+        |st| {
+            if st.closed {
+                return Err(WSA_OPERATION_ABORTED);
+            }
+            let peer = match st.phase {
+                Phase::Pending => return Err(WSAEWOULDBLOCK),
+                Phase::Failed(e) => return Err(e),
+                Phase::Connected(a) => Some(a),
+                Phase::Idle => None,
+            };
+            let session = st.udp.clone();
+            let queue = session.reads.clone();
+            let ranges = buffers(p, n)?;
+            Ok((queue, (session, peer, ranges, unsafe { *flags })))
+        },
+        move |socket, op, (session, peer, ranges, flags)| {
+            let mut request = Receive {
+                session,
+                peer,
+                buffers: ranges,
+                from,
+                len,
+                flags,
+            };
+            Box::new(move || {
+                let result = request.read(socket.as_raw_socket() as _, Some(&op));
+                op.finish(result, request.flags);
+            })
+        },
     )?;
     Err(WSA_IO_PENDING)
 }
@@ -578,6 +667,8 @@ pub(super) fn wsa_recv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use socket2::{Domain, Type};
+    use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
 
     #[test]
@@ -610,5 +701,223 @@ mod tests {
         let completed = done_rx.recv_timeout(Duration::from_secs(2));
         release_tx.send(()).unwrap();
         completed.expect("queued cancellation waited for active operation");
+    }
+
+    #[test]
+    fn submit_racing_with_worker_exit_is_not_lost() {
+        let queue = Arc::new(Queue::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *queue.exit_hook.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let (first_tx, first_rx) = mpsc::channel();
+        queue
+            .submit(
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move || first_tx.send(()).unwrap()),
+            )
+            .unwrap();
+        first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            queue.jobs.try_lock().is_err(),
+            "worker exited without holding queue lock"
+        );
+
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let owner = queue.clone();
+        let submitter = thread::spawn(move || {
+            attempt_tx.send(()).unwrap();
+            owner
+                .submit(
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(move || done_tx.send(()).unwrap()),
+                )
+                .unwrap();
+            submitted_tx.send(()).unwrap();
+        });
+        attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let blocked = matches!(
+            submitted_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release_tx.send(()).unwrap();
+        submitted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        submitter.join().unwrap();
+        assert!(blocked, "submit bypassed the exiting worker's lock");
+    }
+
+    fn termination_observes_registered_job(cancel_only: bool) {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let entry = state(s).unwrap();
+        let queue = entry.lock().unwrap().udp.sends.clone();
+        let (active_tx, active_rx) = mpsc::channel();
+        let (release_active_tx, release_active_rx) = mpsc::channel();
+        queue
+            .submit(
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move || {
+                    active_tx.send(()).unwrap();
+                    release_active_rx.recv().unwrap();
+                }),
+            )
+            .unwrap();
+        active_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (hook_tx, hook_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        test_gate::install(
+            test_gate::UDP_SUBMIT,
+            Box::new(move || {
+                hook_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }),
+        );
+        let ov = Box::into_raw(Box::new(OVERLAPPED::default()));
+        let ov_addr = ov as usize;
+        let (done_tx, done_rx) = mpsc::channel();
+        let submit = thread::spawn(move || {
+            let ov = ov_addr as *mut OVERLAPPED;
+            schedule(
+                s,
+                ov,
+                None,
+                |st| {
+                    if st.closed {
+                        return Err(WSA_OPERATION_ABORTED);
+                    }
+                    let session = st.udp.clone();
+                    let queue = session.sends.clone();
+                    Ok((queue, session))
+                },
+                move |_socket, op, _session| {
+                    Box::new(move || {
+                        op.finish(Ok(1), 0);
+                        let _ = done_tx.send(());
+                    })
+                },
+            )
+        });
+        hook_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            let rc = if cancel_only {
+                completion::cancel(s as HANDLE, ov_addr as *const OVERLAPPED)
+            } else {
+                close(s)
+            };
+            let _ = stopped_tx.send(rc);
+        });
+        let lock_held = SOCKETS.try_lock().is_err();
+        let early_stop = match stopped_rx.recv_timeout(Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Ok(rc) => Some(rc),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(i32::MIN),
+        };
+        release_tx.send(()).unwrap();
+        let submit_result = submit.join().unwrap();
+        let done_promptly = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let stop_result = match early_stop {
+            Some(rc) => Some(rc),
+            None => stopped_rx.recv_timeout(Duration::from_secs(2)).ok(),
+        };
+        let _ = release_active_tx.send(());
+        if !done_promptly {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
+        stopper.join().unwrap();
+        if cancel_only {
+            assert_eq!(close(s), 0);
+        }
+        drop(unsafe { Box::from_raw(ov) });
+
+        assert!(lock_held, "submission released SOCKETS before queueing");
+        assert!(
+            early_stop.is_none(),
+            "termination ran before job was queued"
+        );
+        assert!(
+            submit_result.is_ok(),
+            "submission failed: {submit_result:?}"
+        );
+        assert!(done_promptly, "cancelled job stayed behind the active job");
+        assert_eq!(stop_result, Some(if cancel_only { 1 } else { 0 }));
+    }
+
+    fn cancel_lookup_serializes_new_submission() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let entry = state(s).unwrap();
+        let mut first_ov = Box::new(OVERLAPPED::default());
+        let first = Operation::new(&entry, &mut *first_ov, None).unwrap();
+        let first_addr = (&mut *first_ov as *mut OVERLAPPED) as usize;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        test_gate::CANCEL_SOCKET.store(s, Ordering::Release);
+        test_gate::install(
+            test_gate::CANCEL_LOOKUP,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }),
+        );
+        let canceller =
+            thread::spawn(move || completion::cancel(s as HANDLE, first_addr as *const OVERLAPPED));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut second_ov = Box::new(OVERLAPPED::default());
+        let second_addr = (&mut *second_ov as *mut OVERLAPPED) as usize;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let submitter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = schedule(
+                s,
+                second_addr as *mut OVERLAPPED,
+                None,
+                |st| Ok((st.udp.sends.clone(), ())),
+                move |_socket, op, ()| {
+                    Box::new(move || {
+                        op.finish(Ok(0), 0);
+                        done_tx.send(()).unwrap();
+                    })
+                },
+            );
+            submitted_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let locked = SOCKETS.try_lock().is_err();
+        let early = submitted_rx.recv_timeout(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        let cancel_result = canceller.join().unwrap();
+        test_gate::CANCEL_SOCKET.store(0, Ordering::Release);
+        let submitted = match early {
+            Ok(result) => result,
+            Err(_) => submitted_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        };
+        submitter.join().unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(locked, "cancel released SOCKETS after lookup");
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(cancel_result, 1);
+        assert!(first.cancelled.load(Ordering::Acquire));
+        assert!(submitted.is_ok());
+        drop(first);
+        assert_eq!(close(s), 0);
+    }
+
+    #[test]
+    fn close_and_cancel_observe_registered_job() {
+        termination_observes_registered_job(false);
+        termination_observes_registered_job(true);
+        cancel_lookup_serializes_new_submission();
     }
 }

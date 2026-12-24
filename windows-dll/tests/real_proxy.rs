@@ -1,0 +1,126 @@
+use socket2::{Domain, Socket, Type};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, UdpSocket},
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+use winsocks5_core::{Address, Socks5Client};
+
+#[test]
+#[ignore = "helper for the real proxy test"]
+fn proxy_echo_helper() {
+    let tcp = TcpListener::bind("0.0.0.0:0").unwrap();
+    let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    println!(
+        "ECHO_PORTS {} {}",
+        tcp.local_addr().unwrap().port(),
+        udp.local_addr().unwrap().port()
+    );
+    let worker = thread::spawn(move || {
+        let (mut client, _) = tcp.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = [0; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        client.write_all(b"pong").unwrap();
+    });
+    for _ in 0..2 {
+        let mut buf = [0; 32];
+        let (n, peer) = udp.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        udp.send_to(b"pong", peer).unwrap();
+    }
+    worker.join().unwrap();
+}
+
+// PowerShell: $env:WINSOCKS5_REAL_PROXY='127.0.0.1:1080'; cargo test --test real_proxy -- --ignored --exact tcp_and_udp_through_real_proxy --nocapture
+#[test]
+#[ignore = "requires a user-supplied local SOCKS5 proxy"]
+fn tcp_and_udp_through_real_proxy() {
+    let proxy: SocketAddr = std::env::var("WINSOCKS5_REAL_PROXY")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let SocketAddr::V4(proxy) = proxy else {
+        panic!("IPv4 proxy required")
+    };
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("1.1.1.1:53").unwrap();
+    let local = match probe.local_addr().unwrap() {
+        SocketAddr::V4(v) => *v.ip(),
+        _ => unreachable!(),
+    };
+    assert!(!local.is_loopback() && !local.is_unspecified());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "proxy_echo_helper", "--nocapture"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let (tcp_port, udp_port) = loop {
+        line.clear();
+        assert!(
+            output.read_line(&mut line).unwrap() > 0,
+            "echo helper exited"
+        );
+        if let Some(ports) = line.split("ECHO_PORTS ").nth(1) {
+            let mut ports = ports.split_whitespace();
+            break (
+                ports.next().unwrap().parse::<u16>().unwrap(),
+                ports.next().unwrap().parse::<u16>().unwrap(),
+            );
+        }
+    };
+    let tcp_target = SocketAddr::from((local, tcp_port));
+    let udp_target = SocketAddr::from((local, udp_port));
+    let client = Socks5Client::new(SocketAddr::V4(proxy), Duration::from_secs(5), None).unwrap();
+    let association = client.associate_udp().unwrap();
+    association
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    association
+        .send_to(b"ping", &Address::Ip(udp_target))
+        .unwrap();
+    let (body, _) = association
+        .receive()
+        .expect("UDP via SOCKS5 core timed out or failed");
+    assert_eq!(body, b"pong");
+    eprintln!("SOCKS5 core UDP exchange passed");
+    drop(association);
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_ADDRESS", proxy.ip().to_string());
+        std::env::set_var("SOCKS5_PROXY_PORT", proxy.port().to_string());
+        std::env::set_var("SOCKS5_PROXY_TIMEOUT", "5");
+        std::env::remove_var("SOCKS5_PROXY_LOGIN");
+        std::env::remove_var("SOCKS5_PROXY_PASSWORD");
+    }
+    assert_eq!(winsocks5_windows::winsocks5_install_from_env(), 0);
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.connect(&tcp_target.into()).unwrap();
+    let mut stream = std::net::TcpStream::from(socket);
+    stream.write_all(b"ping").unwrap();
+    let mut buf = [0; 4];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"pong");
+    eprintln!("hooked TCP exchange passed");
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.send_to(b"ping", udp_target).unwrap();
+    let (n, source) = socket
+        .recv_from(&mut buf)
+        .expect("hooked UDP exchange timed out or failed");
+    assert_eq!(&buf[..n], b"pong");
+    assert_eq!(source, udp_target);
+    assert!(child.wait().unwrap().success());
+}

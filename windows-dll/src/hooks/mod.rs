@@ -65,11 +65,64 @@ struct State {
 }
 type Entry = Arc<Mutex<State>>;
 static SOCKETS: LazyLock<Mutex<HashMap<SOCKET, Entry>>> = LazyLock::new(Default::default);
-fn state(s: SOCKET) -> Entry {
-    SOCKETS.lock().unwrap().entry(s).or_default().clone()
+
+#[cfg(test)]
+pub(super) mod test_gate {
+    use super::*;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<u8, Hook>>> = LazyLock::new(Default::default);
+    pub(super) const UDP_SUBMIT: u8 = 2;
+    pub(super) const READY_IOCTL: u8 = 3;
+    pub(super) const WSA_IOCTL: u8 = 4;
+    pub(super) const IOCP_ASSOCIATE: u8 = 5;
+    pub(super) const CANCEL_LOOKUP: u8 = 6;
+    pub(super) static CANCEL_SOCKET: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(super) fn install(site: u8, hook: Hook) {
+        HOOKS.lock().unwrap().insert(site, hook);
+    }
+
+    pub(super) fn reach(site: u8) {
+        let hook = HOOKS.lock().unwrap().remove(&site);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
+
 fn lookup(s: SOCKET) -> Option<Entry> {
     SOCKETS.lock().unwrap().get(&s).cloned()
+}
+fn valid_socket(s: SOCKET) -> bool {
+    if s == 0 || s == INVALID_SOCKET {
+        return false;
+    }
+    let mut value = 0i32;
+    let mut len = size_of::<i32>() as i32;
+    unsafe {
+        getsockopt(
+            s,
+            SOL_SOCKET,
+            SO_TYPE,
+            (&mut value as *mut i32).cast(),
+            &mut len,
+        ) == 0
+    }
+}
+fn entry_locked(sockets: &mut HashMap<SOCKET, Entry>, s: SOCKET) -> Result<Entry> {
+    if let Some(entry) = sockets.get(&s) {
+        return Ok(entry.clone());
+    }
+    if !valid_socket(s) {
+        return Err(WSAENOTSOCK);
+    }
+    let entry = Entry::default();
+    sockets.insert(s, entry.clone());
+    Ok(entry)
+}
+fn state(s: SOCKET) -> Result<Entry> {
+    entry_locked(&mut SOCKETS.lock().unwrap(), s)
 }
 fn phase(s: SOCKET) -> Phase {
     lookup(s)
@@ -180,23 +233,28 @@ fn proxy_for(addr: SocketAddr) -> SocketAddr {
 }
 
 fn close(s: SOCKET) -> i32 {
-    let mut sockets = SOCKETS.lock().unwrap();
-    let rc = unsafe { closesocket(s) };
-    let saved = last();
-    if rc == 0 {
-        let old = sockets.remove(&s);
-        drop(sockets);
-        if let Some(old) = old {
+    let (rc, saved, old) = {
+        let mut sockets = SOCKETS.lock().unwrap();
+        let rc = unsafe { closesocket(s) };
+        let saved = last();
+        let old = if rc == 0 || saved == WSAENOTSOCK {
+            sockets.remove(&s)
+        } else {
+            None
+        };
+        (rc, saved, old)
+    };
+    if let Some(old) = old {
+        let st = {
             let mut st = old.lock().unwrap();
             st.closed = true;
             for op in st.pending.values() {
                 op.store(true, Ordering::Release)
             }
             st.udp.closed.store(true, Ordering::Release);
-            let session = st.udp.clone();
-            drop(st);
-            session.cancel_queued();
-        }
+            st.udp.clone()
+        };
+        st.cancel_queued();
     }
     unsafe { WSASetLastError(saved) };
     rc
@@ -227,7 +285,7 @@ fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
         return fail(WSAEINVAL);
     }
     match kind(s) {
-        SOCK_STREAM => tcp::start(s, addr, None, Vec::new()).map_or_else(fail, |_| 0),
+        SOCK_STREAM => tcp::start(s, addr, null_mut(), Vec::new()).map_or_else(fail, |_| 0),
         SOCK_DGRAM => udp::connect_peer(s, addr).map_or_else(fail, |_| 0),
         _ => unsafe { connect(s, ptr, len) },
     }
@@ -251,20 +309,20 @@ fn wsa_connect(
     route(s, p, n)
 }
 macro_rules! hook {
-    ($list:ident,$target:expr,$handler:path,($($arg:ident:$ty:ty),*) -> $ret:ty) => {{
+    ($list:ident, $target:expr, $handler:path, ($($arg:ident: $ty:ty),*) -> $ret:ty) => {{
         type Api = unsafe extern "system" fn($($ty),*) -> $ret;
         static ORIGINAL: OnceLock<Api> = OnceLock::new();
-        unsafe extern "system" fn detour($($arg:$ty),*) -> $ret {
+        unsafe extern "system" fn detour($($arg: $ty),*) -> $ret {
             if INSIDE.get() || CONFIG.get().is_none() {
-                return unsafe { ORIGINAL.get().unwrap()($($arg),*) }
+                return unsafe { ORIGINAL.get().unwrap()($($arg),*) };
             }
             internal(|| $handler($($arg),*))
         }
         let api: Api = $target;
         let target = api as *mut c_void;
-        let trampoline = unsafe { MinHook::create_hook(target,detour as *mut c_void) }
+        let trampoline = unsafe { MinHook::create_hook(target, detour as *mut c_void) }
             .map_err(|_| WSAEOPNOTSUPP)?;
-        ORIGINAL.set(unsafe { std::mem::transmute::<*mut c_void,Api>(trampoline) }).unwrap();
+        ORIGINAL.set(unsafe { std::mem::transmute::<*mut c_void, Api>(trampoline) }).unwrap();
         $list.push(target);
     }};
 }
@@ -324,30 +382,203 @@ fn install(cfg: Config) -> Result<()> {
         targets: Vec::new(),
         rollback: true,
     };
-    hook!(list,connect,route,(s:SOCKET,p:*const SOCKADDR,n:i32)->i32);
-    hook!(list,WSAConnect,wsa_connect,(s:SOCKET,p:*const SOCKADDR,n:i32,a:*const WSABUF,b:*mut WSABUF,c:*const QOS,d:*const QOS)->i32);
-    hook!(list,ex,tcp::connect_ex,(s:SOCKET,p:*const SOCKADDR,n:i32,data:*const c_void,size:u32,sent:*mut u32,ov:*mut OVERLAPPED)->i32);
-    hook!(list,closesocket,close,(s:SOCKET)->i32);
-    hook!(list,getpeername,peer,(s:SOCKET,p:*mut SOCKADDR,n:*mut i32)->i32);
-    hook!(list,ioctlsocket,ready::ioctl,(s:SOCKET,cmd:i32,arg:*mut u32)->i32);
-    hook!(list,WSAIoctl,ready::wsa_ioctl,(s:SOCKET,cmd:u32,input:*const c_void,size:u32,out:*mut c_void,len:u32,count:*mut u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
-    hook!(list,WSAGetOverlappedResult,completion::get_result,(s:SOCKET,ov:*const OVERLAPPED,count:*mut u32,wait:i32,flags:*mut u32)->i32);
-    hook!(list,WSAEventSelect,ready::event,(s:SOCKET,h:WSAEVENT,mask:i32)->i32);
-    hook!(list,WSAAsyncSelect,ready::window,(s:SOCKET,h:HWND,msg:u32,mask:i32)->i32);
-    hook!(list,WSAEnumNetworkEvents,ready::enumerate,(s:SOCKET,h:WSAEVENT,out:*mut WSANETWORKEVENTS)->i32);
-    hook!(list,select,ready::select_sets,(n:i32,r:*mut FD_SET,w:*mut FD_SET,x:*mut FD_SET,t:*const TIMEVAL)->i32);
-    hook!(list,WSAPoll,ready::poll,(fds:*mut WSAPOLLFD,n:u32,t:i32)->i32);
-    hook!(list,getsockopt,ready::option,(s:SOCKET,level:i32,name:i32,out:*mut u8,len:*mut i32)->i32);
-    hook!(list,sendto,udp::send_to,(s:SOCKET,p:*const u8,n:i32,f:i32,to:*const SOCKADDR,l:i32)->i32);
-    hook!(list,send,udp::send_data,(s:SOCKET,p:*const u8,n:i32,f:i32)->i32);
-    hook!(list,recvfrom,udp::recv_from,(s:SOCKET,p:*mut u8,n:i32,f:i32,from:*mut SOCKADDR,l:*mut i32)->i32);
-    hook!(list,recv,udp::receive,(s:SOCKET,p:*mut u8,n:i32,f:i32)->i32);
-    hook!(list,WSASendTo,udp::wsa_send_to,(s:SOCKET,p:*const WSABUF,n:u32,sent:*mut u32,f:u32,to:*const SOCKADDR,l:i32,ov:*mut OVERLAPPED,cb:Callback)->i32);
-    hook!(list,WSASend,udp::wsa_send,(s:SOCKET,p:*const WSABUF,n:u32,sent:*mut u32,f:u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
-    hook!(list,WSARecvFrom,udp::wsa_recv_from,(s:SOCKET,p:*const WSABUF,n:u32,read:*mut u32,f:*mut u32,from:*mut SOCKADDR,l:*mut i32,ov:*mut OVERLAPPED,cb:Callback)->i32);
-    hook!(list,WSARecv,udp::wsa_recv,(s:SOCKET,p:*const WSABUF,n:u32,read:*mut u32,f:*mut u32,ov:*mut OVERLAPPED,cb:Callback)->i32);
-    hook!(list,CreateIoCompletionPort,completion::associate,(file:HANDLE,port:HANDLE,key:usize,threads:u32)->HANDLE);
-    hook!(list,CancelIoEx,completion::cancel,(file:HANDLE,ov:*const OVERLAPPED)->i32);
+    hook!(list, connect, route, (s: SOCKET, p: *const SOCKADDR, n: i32) -> i32);
+    hook!(
+        list,
+        WSAConnect,
+        wsa_connect,
+        (
+            s: SOCKET,
+            p: *const SOCKADDR,
+            n: i32,
+            a: *const WSABUF,
+            b: *mut WSABUF,
+            c: *const QOS,
+            d: *const QOS
+        ) -> i32
+    );
+    hook!(
+        list,
+        ex,
+        tcp::connect_ex,
+        (
+            s: SOCKET,
+            p: *const SOCKADDR,
+            n: i32,
+            data: *const c_void,
+            size: u32,
+            sent: *mut u32,
+            ov: *mut OVERLAPPED
+        ) -> i32
+    );
+    hook!(list, closesocket, close, (s: SOCKET) -> i32);
+    hook!(list, getpeername, peer, (s: SOCKET, p: *mut SOCKADDR, n: *mut i32) -> i32);
+    hook!(list, ioctlsocket, ready::ioctl, (s: SOCKET, cmd: i32, arg: *mut u32) -> i32);
+    hook!(
+        list,
+        WSAIoctl,
+        ready::wsa_ioctl,
+        (
+            s: SOCKET,
+            cmd: u32,
+            input: *const c_void,
+            size: u32,
+            out: *mut c_void,
+            len: u32,
+            count: *mut u32,
+            ov: *mut OVERLAPPED,
+            cb: Callback
+        ) -> i32
+    );
+    hook!(
+        list,
+        WSAGetOverlappedResult,
+        completion::get_result,
+        (
+            s: SOCKET,
+            ov: *const OVERLAPPED,
+            count: *mut u32,
+            wait: i32,
+            flags: *mut u32
+        ) -> i32
+    );
+    hook!(list, WSAEventSelect, ready::event, (s: SOCKET, h: WSAEVENT, mask: i32) -> i32);
+    hook!(list, WSAAsyncSelect, ready::window, (s: SOCKET, h: HWND, msg: u32, mask: i32) -> i32);
+    hook!(
+        list,
+        WSAEnumNetworkEvents,
+        ready::enumerate,
+        (
+            s: SOCKET,
+            h: WSAEVENT,
+            out: *mut WSANETWORKEVENTS
+        ) -> i32
+    );
+    hook!(
+        list,
+        select,
+        ready::select_sets,
+        (
+            n: i32,
+            r: *mut FD_SET,
+            w: *mut FD_SET,
+            x: *mut FD_SET,
+            t: *const TIMEVAL
+        ) -> i32
+    );
+    hook!(list, WSAPoll, ready::poll, (fds: *mut WSAPOLLFD, n: u32, t: i32) -> i32);
+    hook!(
+        list,
+        getsockopt,
+        ready::option,
+        (
+            s: SOCKET,
+            level: i32,
+            name: i32,
+            out: *mut u8,
+            len: *mut i32
+        ) -> i32
+    );
+    hook!(
+        list,
+        sendto,
+        udp::send_to,
+        (
+            s: SOCKET,
+            p: *const u8,
+            n: i32,
+            f: i32,
+            to: *const SOCKADDR,
+            l: i32
+        ) -> i32
+    );
+    hook!(list, send, udp::send_data, (s: SOCKET, p: *const u8, n: i32, f: i32) -> i32);
+    hook!(
+        list,
+        recvfrom,
+        udp::recv_from,
+        (
+            s: SOCKET,
+            p: *mut u8,
+            n: i32,
+            f: i32,
+            from: *mut SOCKADDR,
+            l: *mut i32
+        ) -> i32
+    );
+    hook!(list, recv, udp::receive, (s: SOCKET, p: *mut u8, n: i32, f: i32) -> i32);
+    hook!(
+        list,
+        WSASendTo,
+        udp::wsa_send_to,
+        (
+            s: SOCKET,
+            p: *const WSABUF,
+            n: u32,
+            sent: *mut u32,
+            f: u32,
+            to: *const SOCKADDR,
+            l: i32,
+            ov: *mut OVERLAPPED,
+            cb: Callback
+        ) -> i32
+    );
+    hook!(
+        list,
+        WSASend,
+        udp::wsa_send,
+        (
+            s: SOCKET,
+            p: *const WSABUF,
+            n: u32,
+            sent: *mut u32,
+            f: u32,
+            ov: *mut OVERLAPPED,
+            cb: Callback
+        ) -> i32
+    );
+    hook!(
+        list,
+        WSARecvFrom,
+        udp::wsa_recv_from,
+        (
+            s: SOCKET,
+            p: *const WSABUF,
+            n: u32,
+            read: *mut u32,
+            f: *mut u32,
+            from: *mut SOCKADDR,
+            l: *mut i32,
+            ov: *mut OVERLAPPED,
+            cb: Callback
+        ) -> i32
+    );
+    hook!(
+        list,
+        WSARecv,
+        udp::wsa_recv,
+        (
+            s: SOCKET,
+            p: *const WSABUF,
+            n: u32,
+            read: *mut u32,
+            f: *mut u32,
+            ov: *mut OVERLAPPED,
+            cb: Callback
+        ) -> i32
+    );
+    hook!(
+        list,
+        CreateIoCompletionPort,
+        completion::associate,
+        (
+            file: HANDLE,
+            port: HANDLE,
+            key: usize,
+            threads: u32
+        ) -> HANDLE
+    );
+    hook!(list, CancelIoEx, completion::cancel, (file: HANDLE, ov: *const OVERLAPPED) -> i32);
     for &p in &list.targets {
         unsafe { MinHook::queue_enable_hook(p) }.map_err(|_| WSAEOPNOTSUPP)?
     }
@@ -498,5 +729,55 @@ mod environment_tests {
         let mut input = values();
         input[3] = Some("x".repeat(256));
         assert!(matches!(parse_environment(input), Err(WSAEINVAL)));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use socket2::{Domain, Socket, Type};
+    use std::os::windows::io::IntoRawSocket;
+
+    #[test]
+    fn invalid_socket_is_not_registered() {
+        assert!(lookup(INVALID_SOCKET).is_none());
+        assert!(matches!(state(INVALID_SOCKET), Err(WSAENOTSOCK)));
+        assert!(lookup(INVALID_SOCKET).is_none());
+    }
+
+    #[test]
+    fn close_removes_state_and_marks_entry_closed() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let raw = socket.into_raw_socket() as SOCKET;
+        let entry = state(raw).unwrap();
+        assert_eq!(close(raw), 0);
+        assert!(lookup(raw).is_none());
+        let st = entry.lock().unwrap();
+        assert!(st.closed);
+        assert!(st.udp.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn missing_socket_close_drops_stale_state() {
+        let _initialized = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let raw = INVALID_SOCKET - 1;
+        let entry = Entry::default();
+        SOCKETS.lock().unwrap().insert(raw, entry.clone());
+        assert_eq!(close(raw), SOCKET_ERROR);
+        assert_eq!(unsafe { WSAGetLastError() }, WSAENOTSOCK);
+        assert!(lookup(raw).is_none());
+        assert!(entry.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn closed_state_rejects_overlapped_operation() {
+        let entry = Entry::default();
+        entry.lock().unwrap().closed = true;
+        let mut ov = OVERLAPPED::default();
+        assert!(matches!(
+            completion::Operation::new(&entry, &mut ov, None),
+            Err(WSA_OPERATION_ABORTED)
+        ));
+        assert!(entry.lock().unwrap().pending.is_empty());
     }
 }
