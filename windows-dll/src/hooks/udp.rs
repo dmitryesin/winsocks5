@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Dmitry Esin
+// SPDX-License-Identifier: GPL-3.0-only
+// This software is provided without warranty. See LICENSE for details.
+
 #![allow(clippy::too_many_arguments)]
 use super::*;
 use completion::Operation;

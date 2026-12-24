@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Dmitry Esin
+// SPDX-License-Identifier: GPL-3.0-only
+// This software is provided without warranty. See LICENSE for details.
+
 mod hooks;
 pub use hooks::winsocks5_install_from_env;
 use std::net::{Ipv4Addr, SocketAddr};

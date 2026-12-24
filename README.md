@@ -1,0 +1,180 @@
+<div align="center">
+
+# Winsocks5
+
+**A SOCKS5 client and Winsock interception library for Windows**
+
+<em>Connect through a SOCKS5 proxy from Rust, or route supported Winsock calls in a Windows process through the same protocol.</em>
+
+</div>
+
+---
+
+## About
+
+Winsocks5 consists of a Rust SOCKS5 client and a Windows DLL that intercepts supported Winsock calls in the current process. The client implements TCP CONNECT and UDP ASSOCIATE; the DLL adapts those operations for applications that explicitly enable its hooks.
+
+| Component | Role | Stack |
+| --- | --- | --- |
+| **winsocks5-core** | SOCKS5 negotiation, authentication, and UDP datagram encoding | Rust standard library |
+| **winsocks5-windows** | Winsock interception and a C-compatible DLL interface | Rust, MinHook, socket2, Windows API |
+
+The project is experimental. The DLL handles a subset of Winsock APIs and should not be treated as a guarantee that every connection in a process goes through the proxy.
+
+## Features
+
+- **TCP and UDP** — SOCKS5 CONNECT and UDP ASSOCIATE, including username/password authentication.
+- **Destination addresses** — IPv4, IPv6, and ASCII domain names in the Rust client.
+- **Winsock interception** — supported TCP and UDP calls can use a proxy after explicit initialization in the current process.
+- **Asynchronous operations** — supported nonblocking calls, overlapped UDP and `ConnectEx`, events, completion routines, and IOCP.
+- **C-compatible interface** — initialize the DLL from an application or open a TCP connection through the exported function.
+
+## Architecture
+
+```text
+Application (Rust) ──> winsocks5-core ──> SOCKS5 proxy ──> destination
+
+Windows application ──> Winsock hooks ──> winsocks5-core ──> SOCKS5 proxy
+                              │
+                              └──> direct connection for excluded addresses
+```
+
+The DLL only affects the process that initializes it. Loading the DLL alone does not install hooks. Loopback, unspecified addresses, and the proxy address itself are excluded from proxy routing.
+
+### Interfaces
+
+| Interface | Purpose |
+| --- | --- |
+| `Socks5Client::connect` | Open a TCP connection through the proxy. |
+| `Socks5Client::negotiate_connected` / `negotiate_transport` | Negotiate SOCKS5 on an existing connected stream or transport. |
+| `Socks5Client::associate_udp` | Create a UDP association and keep its control connection alive. |
+| `udp_relay`, `encode_udp`, `decode_udp` | Work with a relay and SOCKS5 UDP datagrams using an existing socket. |
+| `winsocks5_install_from_env` | Install Winsock hooks using environment configuration. |
+| `winsocks5_connect_ipv4` | Open a TCP connection through an explicitly specified IPv4 proxy. |
+
+When using `decode_udp` with an existing socket, verify the sender is the expected relay before decoding the datagram.
+
+## Quick Start
+
+### Requirements
+
+- Rust and Cargo with support for edition 2024.
+- For the DLL: Windows x64, the Rust MSVC toolchain, and Visual Studio Build Tools.
+- A SOCKS5 proxy. UDP requires a proxy that supports UDP ASSOCIATE.
+
+### Build and test
+
+From the project root, build and test the core library:
+
+```powershell
+cargo build --locked
+cargo test --locked
+```
+
+Build and test the Windows DLL separately:
+
+```powershell
+cd windows-dll
+cargo build --release --locked
+cargo test --locked
+```
+
+The release DLL is generated at `windows-dll/target/release/winsocks5_windows.dll` relative to the project root.
+
+### Enable Winsock interception
+
+Set the proxy configuration in the application's environment before it starts. For example, with the default proxy address and port:
+
+```powershell
+$env:SOCKS5_PROXY_ADDRESS = "127.0.0.1"
+$env:SOCKS5_PROXY_PORT = "12334"
+$env:SOCKS5_PROXY_TIMEOUT = "30"
+```
+
+Link the application against `windows-dll/target/release/winsocks5_windows.dll.lib`, place the DLL alongside the application, and include [`winsocks5_windows.h`](windows-dll/winsocks5_windows.h). After `WSAStartup`, call the initialization function outside `DllMain`, before creating network sockets or starting network threads:
+
+```cpp
+#include "winsocks5_windows.h"
+
+int start_network() {
+    WSADATA data{};
+    int error = WSAStartup(MAKEWORD(2, 2), &data);
+    if (error != 0) return error;
+
+    error = winsocks5_install_from_env();
+    if (error != 0) WSACleanup();
+    return error;
+}
+```
+
+A return value of `0` indicates success; otherwise the function returns a Winsock error code. Close sockets with `closesocket` and call `WSACleanup` when finished. Hooks remain installed for the life of the process; changing the proxy requires a restart.
+
+### Configuration
+
+| Environment variable | Description | Default |
+| --- | --- | --- |
+| `SOCKS5_PROXY_ADDRESS` | IPv4 address of the proxy. | `127.0.0.1` |
+| `SOCKS5_PROXY_PORT` | Proxy port, from 1 to 65535. | `12334` |
+| `SOCKS5_PROXY_TIMEOUT` | Positive timeout in seconds, up to 4,294,967. | `30` |
+| `SOCKS5_PROXY_LOGIN` | Username for SOCKS5 authentication. | Unset |
+| `SOCKS5_PROXY_PASSWORD` | Password for SOCKS5 authentication. | Unset |
+
+Set both login and password to enable authentication; each must contain 1–255 UTF-8 bytes. If both are unset or empty, authentication is disabled. Credentials remain in the process memory for its lifetime.
+
+## Testing
+
+The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, authentication, overlapped operations, cancellation, socket lifecycle, and process exit. To test a release DLL explicitly, run from `windows-dll`:
+
+```powershell
+cargo build --release --locked
+$env:WINSOCKS5_TEST_DLL = (Resolve-Path .\target\release\winsocks5_windows.dll).Path
+try {
+    cargo test --release --locked --test winsock -- --nocapture
+} finally {
+    Remove-Item Env:WINSOCKS5_TEST_DLL
+}
+```
+
+An optional test also exercises TCP and UDP through a user-supplied local SOCKS5 proxy. Run it from `windows-dll` with `WINSOCKS5_REAL_PROXY` set to the proxy address and port:
+
+```powershell
+cargo test --locked --test real_proxy -- --ignored --exact tcp_and_udp_through_real_proxy --nocapture
+```
+
+The external-proxy test has passed with one local proxy without authentication. Short load tests have also been run; long-running behavior and compatibility across proxy implementations remain to be verified.
+
+## Limitations
+
+- SOCKS5 does not encrypt traffic or credentials. Destination domain names supplied to the core are sent to the proxy, while DNS resolution performed by an application or for a UDP relay domain remains local.
+- The DLL accepts an IPv4 proxy address. IPv6 destinations require a dual-stack socket with access to that proxy.
+- Unhooked APIs and providers, including `WSASendMsg`, `WSARecvMsg`, RIO, and direct handle operations, may bypass interception. Windows Thread Pool I/O is not supported.
+- SOCKS5 UDP fragmentation, domain-name senders in received UDP datagrams, and automatic reconnection are not supported.
+- For overlapped operations, keep buffers and `OVERLAPPED` structures alive until completion, including after cancellation or socket closure.
+- Compatibility, error handling, process shutdown, and resource use have not been exhaustively tested. IOCP uses `NtSetIoCompletion` and needs further validation across Windows versions.
+
+## Project Structure
+
+```text
+winsocks5/
+├── src/lib.rs                  # SOCKS5 client and UDP codec
+├── Cargo.toml                  # Core crate
+├── Cargo.lock
+├── windows-dll/
+│   ├── src/lib.rs              # DLL exports
+│   ├── src/hooks/              # Winsock hooks, TCP, UDP, and completion handling
+│   ├── tests/                  # Windows integration and lifecycle tests
+│   ├── winsocks5_windows.h     # C-compatible interface
+│   ├── Cargo.toml              # Windows DLL crate
+│   └── Cargo.lock
+└── .gitignore
+```
+
+## Tech Stack
+
+- **Core:** Rust · SOCKS5
+- **Windows DLL:** Rust · Winsock · MinHook · socket2 · windows-sys
+- **Build:** Cargo · MSVC toolchain
+
+## License
+
+Distributed under the GNU General Public License version 3.0. See [LICENSE](LICENSE) for the full text. Third-party dependencies have their own licenses.

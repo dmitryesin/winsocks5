@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Dmitry Esin
+// SPDX-License-Identifier: GPL-3.0-only
+// This software is provided without warranty. See LICENSE for details.
+
 use super::*;
 use completion::Operation;
 use std::io::{Read, Write};
