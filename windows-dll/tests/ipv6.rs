@@ -1,7 +1,7 @@
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawSocket, FromRawSocket},
@@ -218,15 +218,41 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     assert_ne!(raw, usize::MAX);
     check_tcp(unsafe { TcpStream::from_raw_socket(raw as _) });
 
+    let group: Ipv6Addr = "ff12::114".parse().unwrap();
+    let loopback = 1; // Windows loopback interface index.
+    let receiver = UdpSocket::bind("[::]:0").unwrap();
+    receiver.join_multicast_v6(&group, loopback).unwrap();
+    receiver.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let multicast = SocketAddrV6::new(group, receiver.local_addr().unwrap().port(), 0, loopback);
+
     let udp = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
     udp.set_only_v6(true).unwrap();
+    udp.set_multicast_if_v6(loopback).unwrap();
+    udp.set_multicast_hops_v6(0).unwrap();
+    udp.set_multicast_loop_v6(true).unwrap();
     let udp = UdpSocket::from(udp);
+    let expect_multicast = |expected: &[u8]| {
+        let mut data = [0; 8];
+        let (n, source) = receiver.recv_from(&mut data).unwrap();
+        assert_eq!(&data[..n], expected);
+        assert_eq!(source.port(), udp.local_addr().unwrap().port());
+    };
     udp.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(udp.send_to(b"group", multicast).unwrap(), 5);
+    expect_multicast(b"group");
+
     udp.send_to(b"ping", target).unwrap();
     let mut data = [0; 4];
     assert_eq!(udp.recv_from(&mut data).unwrap(), (4, target));
     assert_eq!(&data, b"ping");
+    let port = udp.local_addr().unwrap().port();
+    udp.connect(multicast).unwrap();
+    assert_eq!(udp.peer_addr().unwrap(), SocketAddr::V6(multicast));
+    assert_eq!(udp.send(b"joined").unwrap(), 6);
+    expect_multicast(b"joined");
+
     udp.connect(target).unwrap();
+    assert_eq!(udp.local_addr().unwrap().port(), port);
     assert_eq!(udp.peer_addr().unwrap(), target);
     udp.send(b"pong").unwrap();
     assert_eq!(udp.recv(&mut data).unwrap(), 4);

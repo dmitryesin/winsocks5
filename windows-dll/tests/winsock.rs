@@ -1,8 +1,8 @@
 mod common;
-use socket2::{Domain, SockAddr, Socket, Type};
+use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::windows::{ffi::OsStrExt, io::AsRawSocket},
     ptr::{null, null_mut},
     sync::mpsc,
@@ -779,6 +779,80 @@ fn udp_loopback_direct() {
     assert_eq!(&data2, b"pong");
 }
 
+fn udp_multicast_direct(l: &TcpListener) {
+    let group = Ipv4Addr::new(239, 255, 42, 17);
+    let interface = Ipv4Addr::LOCALHOST;
+    let receiver = UdpSocket::bind("0.0.0.0:0").unwrap();
+    receiver.join_multicast_v4(&group, &interface).unwrap();
+    receiver.set_read_timeout(Some(TIME)).unwrap();
+    let destination = SocketAddr::from((group, receiver.local_addr().unwrap().port()));
+    let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let sender_port = sender.local_addr().unwrap().port();
+    SockRef::from(&sender)
+        .set_multicast_if_v4(&interface)
+        .unwrap();
+    sender.set_multicast_loop_v4(true).unwrap();
+    sender.set_multicast_ttl_v4(0).unwrap();
+    sender.set_read_timeout(Some(TIME)).unwrap();
+    let expect_packet = |expected: &[u8]| {
+        let mut data = [0; 32];
+        let (n, source) = receiver.recv_from(&mut data).unwrap();
+        assert_eq!(&data[..n], expected);
+        assert_eq!(source.port(), sender_port);
+    };
+
+    assert_eq!(sender.send_to(b"sendto", destination).unwrap(), 6);
+    expect_packet(b"sendto");
+
+    let server = udp_echo_proxy(l);
+    let expect_proxied = || {
+        let mut data = [0; 8];
+        sender.send(b"unicast").unwrap();
+        let n = sender.recv(&mut data).unwrap();
+        assert_eq!(&data[..n], b"unicast");
+    };
+    sender.connect(TARGET).unwrap();
+    expect_proxied();
+
+    let address = SockAddr::from(destination);
+    let data = b"WSASendTo";
+    let buffer = WSABUF {
+        buf: data.as_ptr().cast_mut().cast(),
+        len: data.len() as u32,
+    };
+    let mut sent = 0;
+    assert_eq!(
+        unsafe {
+            WSASendTo(
+                sender.as_raw_socket() as _,
+                &buffer,
+                1,
+                &mut sent,
+                0,
+                address.as_ptr().cast(),
+                address.len(),
+                null_mut(),
+                None,
+            )
+        },
+        0,
+        "WSASendTo error {}",
+        unsafe { WSAGetLastError() }
+    );
+    assert_eq!(sent, buffer.len);
+    expect_packet(data);
+
+    sender.connect(destination).unwrap();
+    assert_eq!(sender.peer_addr().unwrap(), destination);
+    assert_eq!(sender.send(b"connected").unwrap(), 9);
+    expect_packet(b"connected");
+    sender.connect(TARGET).unwrap();
+    assert_eq!(sender.local_addr().unwrap().port(), sender_port);
+    expect_proxied();
+    drop(sender);
+    server.join().unwrap();
+}
+
 fn tcp_proxy_drop(l: &TcpListener) {
     let l = l.try_clone().unwrap();
     let server = thread::spawn(move || {
@@ -1254,5 +1328,6 @@ fn winsock_end_to_end() {
     udp_multiple_pending(&l);
     udp_peek_and_scatter(&l);
     udp_loopback_direct();
+    udp_multicast_direct(&l);
     direct_loopback();
 }

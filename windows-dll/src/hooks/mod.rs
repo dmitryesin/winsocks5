@@ -322,23 +322,35 @@ fn peer(s: SOCKET, out: *mut SOCKADDR, len: *mut i32) -> i32 {
     }
 }
 
+fn connection_target(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> Option<(SocketAddr, i32)> {
+    let addr = unsafe { address(ptr, len) }.filter(|a| !direct(*a))?;
+    let kind = kind(s);
+    if kind == SOCK_DGRAM && udp::is_multicast(addr) {
+        return None;
+    }
+    Some((addr, kind))
+}
+
+fn finish_direct_connect(s: SOCKET, rc: i32) -> i32 {
+    if rc == 0
+        && let Some(st) = lookup(s)
+    {
+        st.lock().unwrap().phase = Phase::Idle;
+    }
+    rc
+}
+
 fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
     if matches!(phase(s), Phase::Pending) {
         return fail(WSAEALREADY);
     }
-    let Some(addr) = (unsafe { address(ptr, len) }).filter(|a| !direct(*a)) else {
-        let rc = unsafe { connect(s, ptr, len) };
-        if rc == 0
-            && let Some(st) = lookup(s)
-        {
-            st.lock().unwrap().phase = Phase::Idle
-        }
-        return rc;
+    let Some((addr, kind)) = connection_target(s, ptr, len) else {
+        return finish_direct_connect(s, unsafe { connect(s, ptr, len) });
     };
     if addr.port() == 0 {
         return fail(WSAEINVAL);
     }
-    match kind(s) {
+    match kind {
         SOCK_STREAM => tcp::start(s, addr, null_mut(), Vec::new()).map_or_else(fail, |_| 0),
         SOCK_DGRAM => udp::connect_peer(s, addr).map_or_else(fail, |_| 0),
         _ => unsafe { connect(s, ptr, len) },
@@ -355,8 +367,8 @@ fn wsa_connect(
     d: *const QOS,
 ) -> i32 {
     if !a.is_null() || !b.is_null() || !c.is_null() || !d.is_null() {
-        if unsafe { address(p, n) }.is_none_or(direct) {
-            return unsafe { WSAConnect(s, p, n, a, b, c, d) };
+        if connection_target(s, p, n).is_none() {
+            return finish_direct_connect(s, unsafe { WSAConnect(s, p, n, a, b, c, d) });
         }
         return fail(WSAEOPNOTSUPP);
     }

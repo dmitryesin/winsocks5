@@ -143,20 +143,30 @@ fn gate(s: SOCKET) -> Result<Option<SocketAddr>> {
         Phase::Idle => Ok(None),
     }
 }
+pub(super) fn is_multicast(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_multicast()
+}
+
 pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
     SocketFamily::of(s)?.check_destination(addr)?;
-    let mut local = SOCKADDR_STORAGE::default();
+    let mut endpoint = SOCKADDR_STORAGE::default();
+    let raw = (&mut endpoint as *mut SOCKADDR_STORAGE).cast();
     let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
-    if unsafe { getsockname(s, (&mut local as *mut SOCKADDR_STORAGE).cast(), &mut len) } != 0 {
+    let any = SockAddr::from(if addr.is_ipv4() {
+        SocketAddr::from(([0u8; 4], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    });
+    if unsafe { getsockname(s, raw, &mut len) } != 0 {
         if last() != WSAEINVAL {
             return Err(last());
         }
-        let any = SockAddr::from(if addr.is_ipv4() {
-            SocketAddr::from(([0u8; 4], 0))
-        } else {
-            SocketAddr::from(([0u16; 8], 0))
-        });
         if unsafe { bind(s, any.as_ptr().cast(), any.len()) } != 0 {
+            return Err(last());
+        }
+    } else if unsafe { getpeername(s, raw, &mut len) } == 0 {
+        // Clear the native peer so Winsock accepts datagrams from the relay.
+        if unsafe { connect(s, any.as_ptr().cast(), any.len()) } != 0 {
             return Err(last());
         }
     }
@@ -328,7 +338,7 @@ fn translated(s: SOCKET, to: *const SOCKADDR, len: i32) -> Result<Option<SocketA
     if to.is_null() {
         return Ok(connected);
     }
-    Ok(unsafe { address(to, len) }.filter(|a| !direct(*a)))
+    Ok(unsafe { address(to, len) }.filter(|a| !direct(*a) && !is_multicast(*a)))
 }
 
 pub(super) fn send_to(s: SOCKET, p: *const u8, n: i32, f: i32, to: *const SOCKADDR, l: i32) -> i32 {
@@ -668,6 +678,23 @@ mod tests {
     use socket2::{Domain, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn multicast_bypass_covers_ipv4_and_ipv6_ranges() {
+        for (addr, expected) in [
+            ("223.255.255.255:1234", false),
+            ("224.0.0.0:1234", true),
+            ("239.255.255.255:1234", true),
+            ("240.0.0.0:1234", false),
+            ("[::ffff:239.0.0.1]:1234", true),
+            ("[feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:1234", false),
+            ("[ff00::]:1234", true),
+            ("[ff02::1%1]:1234", true),
+            ("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:1234", true),
+        ] {
+            assert_eq!(is_multicast(addr.parse().unwrap()), expected, "{addr}");
+        }
+    }
 
     #[test]
     fn cancelled_queued_job_completes_while_active_job_is_blocked() {
