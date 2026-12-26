@@ -437,7 +437,7 @@ fn install(cfg: Config) -> Result<()> {
     if unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            winsocks5_install_from_env as *const u16,
+            winsocks5_init as *const u16,
             &mut module,
         )
     } == 0
@@ -732,7 +732,7 @@ fn parse_environment(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn winsocks5_install_from_env() -> i32 {
+pub extern "system" fn winsocks5_init() -> i32 {
     std::panic::catch_unwind(|| {
         let mut values: [Option<String>; 5] = Default::default();
         for (slot, name) in values.iter_mut().zip([

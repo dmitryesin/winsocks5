@@ -20,12 +20,12 @@ fn install_env() -> i32 {
             let dll = LoadLibraryW(path.as_ptr());
             assert!(!dll.is_null());
             let function =
-                GetProcAddress(dll, c"winsocks5_install_from_env".as_ptr().cast()).unwrap();
+                GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
             let function: extern "system" fn() -> i32 = std::mem::transmute(function);
             function()
         }
     } else {
-        winsocks5::winsocks5_install_from_env()
+        winsocks5::winsocks5_init()
     }
 }
 

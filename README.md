@@ -50,7 +50,7 @@ The DLL only affects the process that initializes it. Loading the DLL alone does
 | `Socks5Client::negotiate_connected` / `negotiate_transport` | Negotiate SOCKS5 on an existing connected stream or transport. |
 | `Socks5Client::associate_udp` | Create a UDP association and keep its control connection alive. |
 | `udp_relay`, `encode_udp`, `decode_udp` | Work with a relay and SOCKS5 UDP datagrams using an existing socket. |
-| `winsocks5_install_from_env` | Install Winsock hooks using environment configuration. |
+| `winsocks5_init` | Install Winsock hooks using environment configuration. |
 | `winsocks5_connect` | Open a TCP connection without SOCKS5 authentication using IPv4 or IPv6 Winsock addresses for the proxy and destination. Each address is passed with its length. |
 | `winsocks5_connect_ipv4` | Open a TCP connection using the original IPv4-only ABI. |
 
@@ -103,7 +103,7 @@ int start_network() {
     int error = WSAStartup(MAKEWORD(2, 2), &data);
     if (error != 0) return error;
 
-    error = winsocks5_install_from_env();
+    error = winsocks5_init();
     if (error != 0) WSACleanup();
     return error;
 }

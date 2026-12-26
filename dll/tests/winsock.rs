@@ -26,13 +26,13 @@ fn install(port: u16) {
         unsafe {
             let dll = LoadLibraryW(path.as_ptr());
             assert!(!dll.is_null());
-            let func = GetProcAddress(dll, c"winsocks5_install_from_env".as_ptr().cast()).unwrap();
+            let func = GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
             std::mem::transmute::<unsafe extern "system" fn() -> isize, extern "system" fn() -> i32>(
                 func,
             )
         }
     } else {
-        winsocks5::winsocks5_install_from_env
+        winsocks5::winsocks5_init
     };
     common::configure(0, 3);
     assert_eq!(install(), WSAEINVAL);

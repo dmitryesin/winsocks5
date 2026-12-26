@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         Threading::WaitForSingleObject,
     },
 };
-use winsocks5::{winsocks5_connect, winsocks5_install_from_env};
+use winsocks5::{winsocks5_connect, winsocks5_init};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_V6: [u8; 22] = [
@@ -119,13 +119,13 @@ type Connect = unsafe extern "system" fn(*const SOCKADDR, i32, *const SOCKADDR, 
 
 fn dll_functions() -> (Install, Connect) {
     let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") else {
-        return (winsocks5_install_from_env, winsocks5_connect);
+        return (winsocks5_init, winsocks5_connect);
     };
     let path: Vec<_> = path.encode_wide().chain([0]).collect();
     unsafe {
         let dll = LoadLibraryW(path.as_ptr());
         assert!(!dll.is_null());
-        let install = GetProcAddress(dll, c"winsocks5_install_from_env".as_ptr().cast()).unwrap();
+        let install = GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
         let connect = GetProcAddress(dll, c"winsocks5_connect".as_ptr().cast()).unwrap();
         (
             std::mem::transmute::<_, Install>(install),

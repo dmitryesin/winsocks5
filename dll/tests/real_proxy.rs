@@ -100,7 +100,7 @@ fn tcp_and_udp_through_real_proxy() {
         std::env::remove_var("SOCKS5_PROXY_LOGIN");
         std::env::remove_var("SOCKS5_PROXY_PASSWORD");
     }
-    assert_eq!(winsocks5::winsocks5_install_from_env(), 0);
+    assert_eq!(winsocks5::winsocks5_init(), 0);
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))

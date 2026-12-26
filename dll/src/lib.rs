@@ -3,7 +3,7 @@
 // This software is provided without warranty. See LICENSE for details.
 
 mod hooks;
-pub use hooks::winsocks5_install_from_env;
+pub use hooks::winsocks5_init;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::io::IntoRawSocket;
 use std::time::Duration;
