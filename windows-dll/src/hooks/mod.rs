@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     io,
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpStream},
     os::windows::io::{AsRawSocket, BorrowedSocket},
     ptr::{self, null_mut},
     sync::{
@@ -182,7 +182,7 @@ fn kind(s: SOCKET) -> i32 {
     };
     value
 }
-fn address(ptr: *const SOCKADDR, len: i32) -> Option<SocketAddr> {
+pub(crate) unsafe fn address(ptr: *const SOCKADDR, len: i32) -> Option<SocketAddr> {
     if ptr.is_null() || len < 2 {
         return None;
     }
@@ -216,23 +216,73 @@ fn put_address(addr: SocketAddr, out: *mut SOCKADDR, len: *mut i32) -> Result<()
     Ok(())
 }
 fn direct(addr: SocketAddr) -> bool {
-    let ip = addr.ip().to_canonical();
-    ip.is_loopback() || ip.is_unspecified() || addr == config().proxy
+    let addr = canonical_address(addr);
+    addr.ip().is_loopback() || addr.ip().is_unspecified() || addr == config().proxy
 }
-fn proxy_for(addr: SocketAddr) -> SocketAddr {
-    let proxy = config().proxy;
-    if addr.is_ipv6() {
-        SocketAddr::new(
-            (match proxy.ip() {
-                std::net::IpAddr::V4(ip) => ip,
-                _ => unreachable!(),
-            })
-            .to_ipv6_mapped()
-            .into(),
-            proxy.port(),
-        )
-    } else {
-        proxy
+
+pub(crate) fn canonical_address(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |ip| SocketAddr::from((ip, addr.port()))),
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SocketFamily {
+    V4,
+    V6Only,
+    DualStack,
+}
+
+impl SocketFamily {
+    fn of(s: SOCKET) -> Result<Self> {
+        let mut info = WSAPROTOCOL_INFOW::default();
+        let mut len = size_of::<WSAPROTOCOL_INFOW>() as i32;
+        if unsafe {
+            getsockopt(
+                s,
+                SOL_SOCKET,
+                SO_PROTOCOL_INFOW,
+                (&mut info as *mut WSAPROTOCOL_INFOW).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(last());
+        }
+        match info.iAddressFamily {
+            family if family == i32::from(AF_INET) => Ok(Self::V4),
+            family if family == i32::from(AF_INET6) => {
+                let borrowed = unsafe { BorrowedSocket::borrow_raw(s as _) };
+                if SockRef::from(&borrowed).only_v6().map_err(error)? {
+                    Ok(Self::V6Only)
+                } else {
+                    Ok(Self::DualStack)
+                }
+            }
+            _ => Err(WSAEAFNOSUPPORT),
+        }
+    }
+
+    fn check_destination(self, addr: SocketAddr) -> Result<()> {
+        match (self, addr) {
+            (Self::V4, SocketAddr::V4(_)) | (Self::DualStack, SocketAddr::V6(_)) => Ok(()),
+            (Self::V6Only, SocketAddr::V6(v6)) if v6.ip().to_ipv4_mapped().is_none() => Ok(()),
+            _ => Err(WSAEAFNOSUPPORT),
+        }
+    }
+
+    fn transport_address(self, addr: SocketAddr) -> Result<SocketAddr> {
+        let addr = canonical_address(addr);
+        match (self, addr) {
+            (Self::DualStack, SocketAddr::V4(v4)) => {
+                Ok(SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())))
+            }
+            _ => self.check_destination(addr).map(|()| addr),
+        }
     }
 }
 
@@ -276,7 +326,7 @@ fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
     if matches!(phase(s), Phase::Pending) {
         return fail(WSAEALREADY);
     }
-    let Some(addr) = address(ptr, len).filter(|a| !direct(*a)) else {
+    let Some(addr) = (unsafe { address(ptr, len) }).filter(|a| !direct(*a)) else {
         let rc = unsafe { connect(s, ptr, len) };
         if rc == 0
             && let Some(st) = lookup(s)
@@ -305,7 +355,7 @@ fn wsa_connect(
     d: *const QOS,
 ) -> i32 {
     if !a.is_null() || !b.is_null() || !c.is_null() || !d.is_null() {
-        if address(p, n).is_none_or(direct) {
+        if unsafe { address(p, n) }.is_none_or(direct) {
             return unsafe { WSAConnect(s, p, n, a, b, c, d) };
         }
         return fail(WSAEOPNOTSUPP);
@@ -626,16 +676,21 @@ fn parse_environment(
     values: [Option<String>; 5],
 ) -> Result<(SocketAddr, Duration, Option<Credentials>)> {
     let [address, port, timeout, username, password] = values;
-    let address: Ipv4Addr = address
-        .as_deref()
-        .unwrap_or("127.0.0.1")
-        .parse()
-        .map_err(|_| WSAEINVAL)?;
+    let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
         .as_deref()
         .unwrap_or("12334")
         .parse()
         .map_err(|_| WSAEINVAL)?;
+    let proxy = match address.parse::<Ipv4Addr>() {
+        Ok(ip) => SocketAddr::from((ip, port)),
+        Err(_) => SocketAddr::V6(
+            format!("[{address}]:{port}")
+                .parse::<SocketAddrV6>()
+                .map_err(|_| WSAEINVAL)?,
+        ),
+    };
+    let proxy = canonical_address(proxy);
     let seconds: u32 = timeout
         .as_deref()
         .unwrap_or("30")
@@ -658,14 +713,10 @@ fn parse_environment(
     } else {
         Some(Credentials { username, password })
     };
-    if address.is_unspecified() || port == 0 {
+    if proxy.ip().is_unspecified() || port == 0 {
         return Err(WSAEINVAL);
     }
-    Ok((
-        SocketAddr::from((address, port)),
-        Duration::from_millis(millis as u64),
-        credentials,
-    ))
+    Ok((proxy, Duration::from_millis(millis as u64), credentials))
 }
 
 #[unsafe(no_mangle)]
@@ -715,9 +766,23 @@ mod environment_tests {
         let (_, timeout, auth) = parse_environment(values()).unwrap();
         assert_eq!(timeout, Duration::from_secs(5));
         assert_eq!(auth.unwrap().username, b"user");
+        for (input, expected) in [
+            ("::1", "[::1]:19081"),
+            ("fe80::1%12", "[fe80::1%12]:19081"),
+            ("::ffff:127.0.0.1", "127.0.0.1:19081"),
+        ] {
+            let mut vars = values();
+            vars[0] = Some(input.into());
+            assert_eq!(
+                parse_environment(vars).unwrap().0,
+                expected.parse().unwrap()
+            );
+        }
         for (index, bad) in [
             (0, "bad"),
             (0, "0.0.0.0"),
+            (0, "::"),
+            (0, "::ffff:0.0.0.0"),
             (1, "0"),
             (1, "65536"),
             (2, "0"),

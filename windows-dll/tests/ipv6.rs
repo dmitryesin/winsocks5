@@ -1,0 +1,235 @@
+use socket2::{Domain, SockAddr, Socket, Type};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawSocket, FromRawSocket},
+    },
+    ptr, thread,
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, WAIT_OBJECT_0},
+    Networking::WinSock::*,
+    System::{
+        IO::OVERLAPPED,
+        LibraryLoader::{GetProcAddress, LoadLibraryW},
+        Threading::WaitForSingleObject,
+    },
+};
+use winsocks5_windows::{winsocks5_connect, winsocks5_install_from_env};
+
+const TIMEOUT: Duration = Duration::from_secs(4);
+const CONNECT_V6: [u8; 22] = [
+    5, 1, 0, 4, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187,
+];
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let (mut client, peer) = listener.accept().unwrap();
+    assert!(peer.is_ipv6());
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut hello = [0; 3];
+    client.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, [5, 1, 0]);
+    client.write_all(&[5, 0]).unwrap();
+    client
+}
+
+fn tcp_echo(mut client: TcpStream, expected: &[u8]) {
+    let mut request = vec![0; expected.len()];
+    client.read_exact(&mut request).unwrap();
+    assert_eq!(request, expected);
+    client.write_all(&[5, 0, 0, 4]).unwrap();
+    client.write_all(&[0; 16]).unwrap();
+    client.write_all(&[0, 1]).unwrap();
+    let mut data = [0; 4];
+    client.read_exact(&mut data).unwrap();
+    client.write_all(&data).unwrap();
+}
+
+fn check_tcp(mut client: TcpStream) {
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    client.write_all(b"ping").unwrap();
+    let mut data = [0; 4];
+    client.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"ping");
+}
+
+fn check_connect_ex(target: SocketAddr) {
+    let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    tcp.set_only_v6(true).unwrap();
+    tcp.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let target = SockAddr::from(target);
+    let s = tcp.as_raw_socket() as SOCKET;
+    let id = WSAID_CONNECTEX;
+    let mut connect_ex: LPFN_CONNECTEX = None;
+    unsafe {
+        assert_eq!(
+            WSAIoctl(
+                s,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                (&raw const id).cast(),
+                size_of_val(&id) as u32,
+                (&raw mut connect_ex).cast(),
+                size_of::<LPFN_CONNECTEX>() as u32,
+                &mut 0,
+                ptr::null_mut(),
+                None,
+            ),
+            0
+        );
+        let mut ov = OVERLAPPED {
+            hEvent: WSACreateEvent() as _,
+            ..Default::default()
+        };
+        assert!(!ov.hEvent.is_null());
+        assert_eq!(
+            connect_ex.unwrap()(
+                s,
+                target.as_ptr().cast(),
+                target.len(),
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                &mut ov,
+            ),
+            0
+        );
+        assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
+        assert_eq!(WaitForSingleObject(ov.hEvent, 4000), WAIT_OBJECT_0);
+        assert_eq!(
+            WSAGetOverlappedResult(s, &ov, &mut 0, 0, &mut 0),
+            1,
+            "WSAGetOverlappedResult error {}",
+            WSAGetLastError()
+        );
+        assert_eq!(
+            setsockopt(s, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, ptr::null(), 0),
+            0
+        );
+        CloseHandle(ov.hEvent);
+    }
+    check_tcp(tcp.into());
+}
+
+type Install = extern "system" fn() -> i32;
+type Connect = unsafe extern "system" fn(*const SOCKADDR, i32, *const SOCKADDR, i32, u32) -> usize;
+
+fn dll_functions() -> (Install, Connect) {
+    let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") else {
+        return (winsocks5_install_from_env, winsocks5_connect);
+    };
+    let path: Vec<_> = path.encode_wide().chain([0]).collect();
+    unsafe {
+        let dll = LoadLibraryW(path.as_ptr());
+        assert!(!dll.is_null());
+        let install = GetProcAddress(dll, c"winsocks5_install_from_env".as_ptr().cast()).unwrap();
+        let connect = GetProcAddress(dll, c"winsocks5_connect".as_ptr().cast()).unwrap();
+        (
+            std::mem::transmute::<_, Install>(install),
+            std::mem::transmute::<_, Connect>(connect),
+        )
+    }
+}
+
+#[test]
+fn ipv6_proxy_and_ipv6_only_sockets() {
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let target_v4: SocketAddr = "192.0.2.3:443".parse().unwrap();
+    // This test binary has one test and installs hooks once per process.
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_ADDRESS", proxy.ip().to_string());
+        std::env::set_var("SOCKS5_PROXY_PORT", proxy.port().to_string());
+        std::env::set_var("SOCKS5_PROXY_TIMEOUT", "3");
+        std::env::remove_var("SOCKS5_PROXY_LOGIN");
+        std::env::remove_var("SOCKS5_PROXY_PASSWORD");
+    }
+    let (install, connect_via_proxy) = dll_functions();
+    assert_eq!(install(), 0);
+
+    let incompatible = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    assert_eq!(
+        incompatible
+            .connect(&target_v4.into())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(WSAEAFNOSUPPORT)
+    );
+
+    let server = thread::spawn(move || {
+        tcp_echo(accept(&listener), &CONNECT_V6);
+        tcp_echo(accept(&listener), &CONNECT_V6);
+        tcp_echo(accept(&listener), &[5, 1, 0, 1, 192, 0, 2, 3, 1, 187]);
+
+        let mut control = accept(&listener);
+        let mut request = [0; 22];
+        control.read_exact(&mut request).unwrap();
+        let mut associate = [0; 22];
+        associate[..4].copy_from_slice(&[5, 3, 0, 4]);
+        assert_eq!(request, associate);
+
+        let relay = UdpSocket::bind("[::1]:0").unwrap();
+        relay.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut reply = [0; 22];
+        reply[..4].copy_from_slice(&[5, 0, 0, 4]);
+        reply[20..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+        control.write_all(&reply).unwrap();
+
+        for payload in [b"ping", b"pong"] {
+            let mut packet = [0; 64];
+            let (len, from) = relay.recv_from(&mut packet).unwrap();
+            assert_eq!(&packet[..3], &[0, 0, 0]);
+            assert_eq!(&packet[3..22], &CONNECT_V6[3..]);
+            assert_eq!(&packet[22..len], payload);
+            relay.send_to(&packet[..len], from).unwrap();
+        }
+    });
+
+    let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    tcp.set_only_v6(true).unwrap();
+    tcp.connect(&target.into()).unwrap();
+    assert_eq!(tcp.peer_addr().unwrap().as_socket(), Some(target));
+    check_tcp(tcp.into());
+    check_connect_ex(target);
+
+    let proxy = SockAddr::from(proxy);
+    let v4 = SockAddr::from(target_v4);
+    assert_eq!(
+        unsafe { connect_via_proxy(ptr::null(), 0, v4.as_ptr().cast(), v4.len(), 3000) },
+        usize::MAX
+    );
+    assert_eq!(
+        unsafe { connect_via_proxy(proxy.as_ptr().cast(), 2, v4.as_ptr().cast(), v4.len(), 3000) },
+        usize::MAX
+    );
+    let raw = unsafe {
+        connect_via_proxy(
+            proxy.as_ptr().cast(),
+            proxy.len(),
+            v4.as_ptr().cast(),
+            v4.len(),
+            3000,
+        )
+    };
+    assert_ne!(raw, usize::MAX);
+    check_tcp(unsafe { TcpStream::from_raw_socket(raw as _) });
+
+    let udp = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+    udp.set_only_v6(true).unwrap();
+    let udp = UdpSocket::from(udp);
+    udp.set_read_timeout(Some(TIMEOUT)).unwrap();
+    udp.send_to(b"ping", target).unwrap();
+    let mut data = [0; 4];
+    assert_eq!(udp.recv_from(&mut data).unwrap(), (4, target));
+    assert_eq!(&data, b"ping");
+    udp.connect(target).unwrap();
+    assert_eq!(udp.peer_addr().unwrap(), target);
+    udp.send(b"pong").unwrap();
+    assert_eq!(udp.recv(&mut data).unwrap(), 4);
+    assert_eq!(&data, b"pong");
+    server.join().unwrap();
+}

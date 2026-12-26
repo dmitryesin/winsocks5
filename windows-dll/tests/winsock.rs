@@ -543,6 +543,13 @@ fn message_window(l: &TcpListener) {
 }
 
 fn dual_stack(l: &TcpListener) {
+    let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let v6_only = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    v6_only.set_only_v6(true).unwrap();
+    assert_eq!(
+        v6_only.connect(&target.into()).unwrap_err().raw_os_error(),
+        Some(WSAEAFNOSUPPORT)
+    );
     let listener = l.try_clone().unwrap();
     let server = thread::spawn(move || {
         let (mut client, _) = listener.accept().unwrap();
@@ -562,7 +569,6 @@ fn dual_stack(l: &TcpListener) {
     });
     let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
     socket.set_only_v6(false).unwrap();
-    let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
     socket.connect(&target.into()).unwrap();
     assert_eq!(socket.peer_addr().unwrap().as_socket(), Some(target));
     server.join().unwrap();

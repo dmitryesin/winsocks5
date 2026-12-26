@@ -3,7 +3,7 @@
 // This software is provided without warranty. See LICENSE for details.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 const SOCKS_VERSION: u8 = 5;
@@ -156,7 +156,11 @@ impl Socks5Client {
 
     pub fn udp_relay(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let mut control = self.open()?;
-        let bind = Address::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let bind = Address::Ip(if self.proxy.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        });
         let relay = request(&mut control, COMMAND_UDP_ASSOCIATE, &bind)?;
         let mut relay = match relay {
             Address::Ip(a) => a,
@@ -169,7 +173,9 @@ impl Socks5Client {
             return Err(invalid("relay port is zero"));
         }
         if relay.ip().is_unspecified() {
-            relay.set_ip(self.proxy.ip());
+            let port = relay.port();
+            relay = self.proxy;
+            relay.set_port(port);
         }
         Ok((control, relay))
     }

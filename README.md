@@ -25,6 +25,7 @@ The project is experimental. The DLL handles a subset of Winsock APIs and should
 
 - **TCP and UDP** — SOCKS5 CONNECT and UDP ASSOCIATE, including username/password authentication.
 - **Destination addresses** — IPv4, IPv6, and ASCII domain names in the Rust client.
+- **Proxy addresses** — IPv4 and IPv6 in the Rust client and Windows DLL.
 - **Winsock interception** — supported TCP and UDP calls can use a proxy after explicit initialization in the current process.
 - **Asynchronous operations** — supported nonblocking calls, overlapped UDP and `ConnectEx`, events, completion routines, and IOCP.
 - **C-compatible interface** — initialize the DLL from an application or open a TCP connection through the exported function.
@@ -50,7 +51,8 @@ The DLL only affects the process that initializes it. Loading the DLL alone does
 | `Socks5Client::associate_udp` | Create a UDP association and keep its control connection alive. |
 | `udp_relay`, `encode_udp`, `decode_udp` | Work with a relay and SOCKS5 UDP datagrams using an existing socket. |
 | `winsocks5_install_from_env` | Install Winsock hooks using environment configuration. |
-| `winsocks5_connect_ipv4` | Open a TCP connection through an explicitly specified IPv4 proxy. |
+| `winsocks5_connect` | Open a TCP connection without SOCKS5 authentication using IPv4 or IPv6 Winsock addresses for the proxy and destination. Each address is passed with its length. |
+| `winsocks5_connect_ipv4` | Open a TCP connection using the original IPv4-only ABI. |
 
 When using `decode_udp` with an existing socket, verify the sender is the expected relay before decoding the datagram.
 
@@ -113,7 +115,7 @@ A return value of `0` indicates success; otherwise the function returns a Winsoc
 
 | Environment variable | Description | Default |
 | --- | --- | --- |
-| `SOCKS5_PROXY_ADDRESS` | IPv4 address of the proxy. | `127.0.0.1` |
+| `SOCKS5_PROXY_ADDRESS` | IPv4 or IPv6 literal. Use an unbracketed IPv6 address such as `::1` or `fe80::1%12`. | `127.0.0.1` |
 | `SOCKS5_PROXY_PORT` | Proxy port, from 1 to 65535. | `12334` |
 | `SOCKS5_PROXY_TIMEOUT` | Positive timeout in seconds, up to 4,294,967. | `30` |
 | `SOCKS5_PROXY_LOGIN` | Username for SOCKS5 authentication. | Unset |
@@ -129,7 +131,7 @@ The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, au
 cargo build --release --locked
 $env:WINSOCKS5_TEST_DLL = (Resolve-Path .\target\release\winsocks5_windows.dll).Path
 try {
-    cargo test --release --locked --test winsock -- --nocapture
+    cargo test --release --locked --test winsock --test ipv6 -- --nocapture
 } finally {
     Remove-Item Env:WINSOCKS5_TEST_DLL
 }
@@ -146,7 +148,7 @@ The external-proxy test has passed with one local proxy without authentication. 
 ## Limitations
 
 - SOCKS5 does not encrypt traffic or credentials. Destination domain names supplied to the core are sent to the proxy, while DNS resolution performed by an application or for a UDP relay domain remains local.
-- The DLL accepts an IPv4 proxy address. IPv6 destinations require a dual-stack socket with access to that proxy.
+- With interception enabled, the application socket must be able to reach the TCP proxy or the UDP relay. An IPv6-only socket requires an IPv6 endpoint. A dual-stack socket can use an IPv4 endpoint through an IPv4-mapped address. Incompatible families return `WSAEAFNOSUPPORT`.
 - Unhooked APIs and providers, including `WSASendMsg`, `WSARecvMsg`, RIO, and direct handle operations, may bypass interception. Windows Thread Pool I/O is not supported.
 - SOCKS5 UDP fragmentation, domain-name senders in received UDP datagrams, and automatic reconnection are not supported.
 - For overlapped operations, keep buffers and `OVERLAPPED` structures alive until completion, including after cancellation or socket closure.

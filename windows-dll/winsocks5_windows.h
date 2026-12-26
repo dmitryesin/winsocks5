@@ -13,6 +13,10 @@ extern "C" {
 
 __declspec(dllimport) int WINAPI winsocks5_install_from_env(void);
 
+__declspec(dllimport) SOCKET WINAPI winsocks5_connect(
+    const SOCKADDR *proxy, int proxy_len, const SOCKADDR *target,
+    int target_len, uint32_t timeout_ms);
+
 __declspec(dllimport) SOCKET WINAPI winsocks5_connect_ipv4(
     uint32_t proxy_ipv4, uint16_t proxy_port, uint32_t target_ipv4,
     uint16_t target_port, uint32_t timeout_ms);

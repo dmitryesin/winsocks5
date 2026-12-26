@@ -7,6 +7,7 @@ pub use hooks::winsocks5_install_from_env;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::io::IntoRawSocket;
 use std::time::Duration;
+use windows_sys::Win32::Networking::WinSock::SOCKADDR;
 use winsocks5_core::{Address, Socks5Client};
 #[unsafe(no_mangle)]
 pub extern "system" fn winsocks5_connect_ipv4(
@@ -16,14 +17,39 @@ pub extern "system" fn winsocks5_connect_ipv4(
     target_port: u16,
     timeout_ms: u32,
 ) -> usize {
+    let proxy = SocketAddr::from((Ipv4Addr::from(proxy_ipv4), proxy_port));
+    let target = SocketAddr::from((Ipv4Addr::from(target_ipv4), target_port));
+    connect_via_proxy(proxy, target, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn winsocks5_connect(
+    proxy: *const SOCKADDR,
+    proxy_len: i32,
+    target: *const SOCKADDR,
+    target_len: i32,
+    timeout_ms: u32,
+) -> usize {
+    let Some(proxy) = (unsafe { hooks::address(proxy, proxy_len) }) else {
+        return usize::MAX;
+    };
+    let Some(target) = (unsafe { hooks::address(target, target_len) }) else {
+        return usize::MAX;
+    };
+    let proxy = hooks::canonical_address(proxy);
+    if proxy.ip().is_unspecified() {
+        return usize::MAX;
+    }
+    connect_via_proxy(proxy, target, timeout_ms)
+}
+
+fn connect_via_proxy(proxy: SocketAddr, target: SocketAddr, timeout_ms: u32) -> usize {
     std::panic::catch_unwind(|| {
         hooks::internal(|| {
-            let proxy = SocketAddr::from((Ipv4Addr::from(proxy_ipv4), proxy_port));
-            let destination =
-                Address::Ip(SocketAddr::from((Ipv4Addr::from(target_ipv4), target_port)));
-            if proxy_port == 0 {
+            if proxy.port() == 0 {
                 return usize::MAX;
             }
+            let destination = Address::Ip(hooks::canonical_address(target));
             Socks5Client::new(proxy, Duration::from_millis(timeout_ms as u64), None)
                 .and_then(|client| client.connect(&destination))
                 .map(|stream| stream.into_raw_socket() as usize)

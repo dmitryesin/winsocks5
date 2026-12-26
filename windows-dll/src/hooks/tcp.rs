@@ -26,7 +26,7 @@ pub(super) fn connect_ex(
     sent: *mut u32,
     ov: *mut OVERLAPPED,
 ) -> i32 {
-    let Some(addr) = address(p, n).filter(|a| !direct(*a)) else {
+    let Some(addr) = (unsafe { address(p, n) }).filter(|a| !direct(*a)) else {
         return unsafe { CONNECT_EX.get().unwrap()(s, p, n, data, size, sent, ov) };
     };
     if ov.is_null() || addr.port() == 0 || kind(s) != SOCK_STREAM {
@@ -77,8 +77,11 @@ pub(super) fn start(
 ) -> Result<()> {
     let mut sockets = SOCKETS.lock().unwrap();
     let entry = entry_locked(&mut sockets, s)?;
-    let socket = duplicate(s)?;
     check_phase(&entry.lock().unwrap())?;
+    let family = SocketFamily::of(s)?;
+    family.check_destination(addr)?;
+    let proxy = family.transport_address(config().proxy)?;
+    let socket = duplicate(s)?;
     let op = if ov.is_null() {
         None
     } else {
@@ -93,7 +96,7 @@ pub(super) fn start(
     };
     drop(sockets);
     if !asynchronous {
-        return run(s, &entry, socket, addr, &initial, None);
+        return run(s, &entry, socket, proxy, addr, &initial, None);
     }
     let pending = if op.is_some() {
         WSA_IO_PENDING
@@ -104,7 +107,7 @@ pub(super) fn start(
     if thread::Builder::new()
         .spawn(move || {
             internal(|| {
-                let result = run(s, &owner, socket, addr, &initial, op.as_ref());
+                let result = run(s, &owner, socket, proxy, addr, &initial, op.as_ref());
                 if let Some(op) = op {
                     op.finish(result.map(|_| initial.len()), 0)
                 }
@@ -199,11 +202,11 @@ fn run(
     s: SOCKET,
     entry: &Entry,
     socket: Socket,
+    proxy: SocketAddr,
     addr: SocketAddr,
     initial: &[u8],
     op: Option<&Operation>,
 ) -> Result<()> {
-    let proxy = proxy_for(addr);
     let timeout = config().timeout;
     let stream = TcpStream::from(socket);
     let mut transport = Handshake {
@@ -215,7 +218,11 @@ fn run(
     let mut negotiate = || -> io::Result<()> {
         transport.connect(proxy)?;
         let client = Socks5Client::new(proxy, timeout, config().credentials.clone())?;
-        client.negotiate_transport(stream.peer_addr()?, &mut transport, &Address::Ip(addr))?;
+        client.negotiate_transport(
+            stream.peer_addr()?,
+            &mut transport,
+            &Address::Ip(canonical_address(addr)),
+        )?;
         transport.write_all(initial)
     };
     let result = negotiate()

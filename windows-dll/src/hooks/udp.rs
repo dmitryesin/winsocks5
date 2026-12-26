@@ -144,6 +144,7 @@ fn gate(s: SOCKET) -> Result<Option<SocketAddr>> {
     }
 }
 pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
+    SocketFamily::of(s)?.check_destination(addr)?;
     let mut local = SOCKADDR_STORAGE::default();
     let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
     if unsafe { getsockname(s, (&mut local as *mut SOCKADDR_STORAGE).cast(), &mut len) } != 0 {
@@ -163,22 +164,12 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn relay_address(relay: SocketAddr, peer: SocketAddr) -> Result<SocketAddr> {
-    match (relay.ip(), peer) {
-        (std::net::IpAddr::V4(ip), SocketAddr::V6(_)) => {
-            Ok(SocketAddr::new(ip.to_ipv6_mapped().into(), relay.port()))
-        }
-        (std::net::IpAddr::V6(_), SocketAddr::V4(_)) => Err(WSAEAFNOSUPPORT),
-        _ => Ok(relay),
-    }
-}
-
 fn transmit(
     s: SOCKET,
     session: &Arc<Session>,
     nonblocking: bool,
     packet: &[u8],
-    peer: SocketAddr,
+    family: SocketFamily,
     flags: u32,
     op: Option<&Operation>,
 ) -> Result<()> {
@@ -200,7 +191,7 @@ fn transmit(
         }
         return Err(WSAEWOULDBLOCK);
     }
-    let relay = SockAddr::from(relay_address(session.open()?, peer)?);
+    let relay = SockAddr::from(family.transport_address(session.open()?)?);
     if session.closed.load(Ordering::Acquire)
         || op.is_some_and(|op| op.cancelled.load(Ordering::Acquire))
     {
@@ -278,6 +269,8 @@ fn submit_send(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> Result<usize> {
+    let family = SocketFamily::of(s)?;
+    family.check_destination(peer)?;
     let mut body = Vec::new();
     for (ptr, len) in buffers(p, n)? {
         if body.len() + len > 65507 {
@@ -285,11 +278,12 @@ fn submit_send(
         }
         body.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) });
     }
-    let packet = encode_udp(&body, &Address::Ip(peer)).map_err(|_| WSAEMSGSIZE)?;
+    let packet =
+        encode_udp(&body, &Address::Ip(canonical_address(peer))).map_err(|_| WSAEMSGSIZE)?;
     let count = body.len();
     if ov.is_null() {
         let (session, nonblocking) = session(s)?;
-        transmit(s, &session, nonblocking, &packet, peer, flags, None)?;
+        transmit(s, &session, nonblocking, &packet, family, flags, None)?;
         return Ok(count);
     }
     schedule(
@@ -314,7 +308,7 @@ fn submit_send(
                         &session,
                         false,
                         &packet,
-                        peer,
+                        family,
                         flags,
                         Some(&op),
                     )
@@ -334,7 +328,7 @@ fn translated(s: SOCKET, to: *const SOCKADDR, len: i32) -> Result<Option<SocketA
     if to.is_null() {
         return Ok(connected);
     }
-    Ok(address(to, len).filter(|a| !direct(*a)))
+    Ok(unsafe { address(to, len) }.filter(|a| !direct(*a)))
 }
 
 pub(super) fn send_to(s: SOCKET, p: *const u8, n: i32, f: i32, to: *const SOCKADDR, l: i32) -> i32 {
@@ -443,17 +437,17 @@ impl Receive {
                 flags = 0;
                 n as usize
             };
-            let source = address(raw, len).ok_or(WSAEAFNOSUPPORT)?;
+            let source = unsafe { address(raw, len) }.ok_or(WSAEAFNOSUPPORT)?;
             let wire = &packet[..count];
             let (body, source) = if self
                 .session
                 .relay()
-                .is_some_and(|relay| relay_address(relay, source) == Ok(source))
+                .is_some_and(|relay| canonical_address(relay) == canonical_address(source))
             {
                 let (data, Address::Ip(peer)) = decode_udp(wire).map_err(|_| WSAEINVAL)? else {
                     return Err(WSAEAFNOSUPPORT);
                 };
-                (data, peer)
+                (data, SocketFamily::of(s)?.transport_address(peer)?)
             } else if self.peer.is_none() && (self.session.relay().is_none() || direct(source)) {
                 (wire, source)
             } else {
