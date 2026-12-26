@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         Threading::WaitForSingleObject,
     },
 };
-use winsocks5_windows::{winsocks5_connect, winsocks5_install_from_env};
+use winsocks5::{winsocks5_connect, winsocks5_install_from_env};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_V6: [u8; 22] = [

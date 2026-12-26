@@ -16,7 +16,7 @@ fn exit_during_negotiation_helper() {
         .parse()
         .unwrap();
     common::configure(port, 5);
-    assert_eq!(winsocks5_windows::winsocks5_install_from_env(), 0);
+    assert_eq!(winsocks5::winsocks5_install_from_env(), 0);
     let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     sock.set_nonblocking(true).unwrap();
     let target: SocketAddr = "192.0.2.3:443".parse().unwrap();

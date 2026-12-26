@@ -25,7 +25,7 @@ fn install_env() -> i32 {
             function()
         }
     } else {
-        winsocks5_windows::winsocks5_install_from_env()
+        winsocks5::winsocks5_install_from_env()
     }
 }
 

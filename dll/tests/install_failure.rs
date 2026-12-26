@@ -15,7 +15,7 @@ fn partial_installation_removes_created_hooks() {
         MinHook::create_hook(conflict, unused_detour as *mut c_void).unwrap();
     }
     common::configure(listener.local_addr().unwrap().port(), 1);
-    let result = winsocks5_windows::winsocks5_install_from_env();
+    let result = winsocks5::winsocks5_install_from_env();
     assert_ne!(result, 0, "failure injection did not work");
     let removal = unsafe { MinHook::remove_hook(first) };
     unsafe {

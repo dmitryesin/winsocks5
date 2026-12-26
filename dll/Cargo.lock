@@ -19,20 +19,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "winsocks5-core"
-version = "0.1.0"
-
-[[package]]
-name = "winsocks5-windows"
-version = "0.1.0"
-dependencies = [
- "winsocks5-core",
- "minhook",
- "socket2",
- "windows-sys",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,3 +140,17 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "winsocks5"
+version = "0.1.0"
+dependencies = [
+ "minhook",
+ "socket2",
+ "windows-sys",
+ "winsocks5-core",
+]
+
+[[package]]
+name = "winsocks5-core"
+version = "0.1.0"

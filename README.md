@@ -17,7 +17,7 @@ Winsocks5 consists of a Rust SOCKS5 client and a Windows DLL that intercepts sup
 | Component | Role | Stack |
 | --- | --- | --- |
 | **winsocks5-core** | SOCKS5 negotiation, authentication, and UDP datagram encoding | Rust standard library |
-| **winsocks5-windows** | Winsock interception and a C-compatible DLL interface | Rust, MinHook, socket2, Windows API |
+| **winsocks5** | Winsock interception and a C-compatible DLL interface | Rust, MinHook, socket2, Windows API |
 
 The project is experimental. The DLL handles a subset of Winsock APIs and should not be treated as a guarantee that every connection in a process goes through the proxy.
 
@@ -76,12 +76,12 @@ cargo test --locked
 Build and test the Windows DLL separately:
 
 ```powershell
-cd windows-dll
+cd dll
 cargo build --release --locked
 cargo test --locked
 ```
 
-The release DLL is generated at `windows-dll/target/release/winsocks5_windows.dll` relative to the project root.
+The release DLL is generated at `dll/target/release/winsocks5.dll` relative to the project root.
 
 ### Enable Winsock interception
 
@@ -93,10 +93,10 @@ $env:SOCKS5_PROXY_PORT = "12334"
 $env:SOCKS5_PROXY_TIMEOUT = "30"
 ```
 
-Link the application against `windows-dll/target/release/winsocks5_windows.dll.lib`, place the DLL alongside the application, and include [`winsocks5_windows.h`](windows-dll/winsocks5_windows.h). After `WSAStartup`, call the initialization function outside `DllMain`, before creating network sockets or starting network threads:
+Link the application against `dll/target/release/winsocks5.dll.lib`, place the DLL alongside the application, and include [`winsocks5.h`](dll/winsocks5.h). After `WSAStartup`, call the initialization function outside `DllMain`, before creating network sockets or starting network threads:
 
 ```cpp
-#include "winsocks5_windows.h"
+#include "winsocks5.h"
 
 int start_network() {
     WSADATA data{};
@@ -125,11 +125,11 @@ Set both login and password to enable authentication; each must contain 1–255 
 
 ## Testing
 
-The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, authentication, overlapped operations, cancellation, socket lifecycle, and process exit. To test a release DLL explicitly, run from `windows-dll`:
+The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, authentication, overlapped operations, cancellation, socket lifecycle, and process exit. To test a release DLL explicitly, run from `dll`:
 
 ```powershell
 cargo build --release --locked
-$env:WINSOCKS5_TEST_DLL = (Resolve-Path .\target\release\winsocks5_windows.dll).Path
+$env:WINSOCKS5_TEST_DLL = (Resolve-Path .\target\release\winsocks5.dll).Path
 try {
     cargo test --release --locked --test winsock --test ipv6 -- --nocapture
 } finally {
@@ -137,7 +137,7 @@ try {
 }
 ```
 
-An optional test also exercises TCP and UDP through a user-supplied local SOCKS5 proxy. Run it from `windows-dll` with `WINSOCKS5_REAL_PROXY` set to the proxy address and port:
+An optional test also exercises TCP and UDP through a user-supplied local SOCKS5 proxy. Run it from `dll` with `WINSOCKS5_REAL_PROXY` set to the proxy address and port:
 
 ```powershell
 cargo test --locked --test real_proxy -- --ignored --exact tcp_and_udp_through_real_proxy --nocapture
@@ -161,11 +161,11 @@ winsocks5/
 ├── src/lib.rs                  # SOCKS5 client and UDP codec
 ├── Cargo.toml                  # Core crate
 ├── Cargo.lock
-├── windows-dll/
+├── dll/
 │   ├── src/lib.rs              # DLL exports
 │   ├── src/hooks/              # Winsock hooks, TCP, UDP, and completion handling
 │   ├── tests/                  # Windows integration and lifecycle tests
-│   ├── winsocks5_windows.h     # C-compatible interface
+│   ├── winsocks5.h             # C-compatible interface
 │   ├── Cargo.toml              # Windows DLL crate
 │   └── Cargo.lock
 └── .gitignore
