@@ -38,6 +38,7 @@ struct Config {
     timeout: Duration,
     client: Socks5Client,
     credentials: Option<Credentials>,
+    proxy_dns: bool,
 }
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static INSTALL: OnceLock<i32> = OnceLock::new();
@@ -217,7 +218,10 @@ fn put_address(addr: SocketAddr, out: *mut SOCKADDR, len: *mut i32) -> Result<()
 }
 fn direct(addr: SocketAddr) -> bool {
     let addr = canonical_address(addr);
-    addr.ip().is_loopback() || addr.ip().is_unspecified() || addr == config().proxy
+    addr.ip().is_loopback()
+        || addr.ip().is_unspecified()
+        || addr == config().proxy
+        || (!config().proxy_dns && addr.port() == 53)
 }
 
 pub(crate) fn canonical_address(addr: SocketAddr) -> SocketAddr {
@@ -652,7 +656,12 @@ fn install(cfg: Config) -> Result<()> {
     unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)?;
     CONFIG.set(cfg).map_err(|_| WSAEALREADY)
 }
-fn install_config(proxy: SocketAddr, timeout: Duration, credentials: Option<Credentials>) -> i32 {
+fn install_config(
+    proxy: SocketAddr,
+    timeout: Duration,
+    credentials: Option<Credentials>,
+    proxy_dns: bool,
+) -> i32 {
     if proxy.ip().is_unspecified() || proxy.port() == 0 || timeout.is_zero() {
         return WSAEINVAL;
     }
@@ -667,6 +676,7 @@ fn install_config(proxy: SocketAddr, timeout: Duration, credentials: Option<Cred
                 timeout,
                 client,
                 credentials: credentials.clone(),
+                proxy_dns,
             })
             .err()
             .unwrap_or(0)
@@ -676,7 +686,8 @@ fn install_config(proxy: SocketAddr, timeout: Duration, credentials: Option<Cred
     if status == 0
         && (config().proxy != proxy
             || config().timeout != timeout
-            || config().credentials != credentials)
+            || config().credentials != credentials
+            || config().proxy_dns != proxy_dns)
     {
         WSAEALREADY
     } else {
@@ -685,9 +696,9 @@ fn install_config(proxy: SocketAddr, timeout: Duration, credentials: Option<Cred
 }
 
 fn parse_environment(
-    values: [Option<String>; 5],
-) -> Result<(SocketAddr, Duration, Option<Credentials>)> {
-    let [address, port, timeout, username, password] = values;
+    values: [Option<String>; 6],
+) -> Result<(SocketAddr, Duration, Option<Credentials>, bool)> {
+    let [address, port, timeout, username, password, dns] = values;
     let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
         .as_deref()
@@ -725,22 +736,33 @@ fn parse_environment(
     } else {
         Some(Credentials { username, password })
     };
+    let proxy_dns = match dns.as_deref() {
+        None | Some("1") => true,
+        Some("0") => false,
+        Some(_) => return Err(WSAEINVAL),
+    };
     if proxy.ip().is_unspecified() || port == 0 {
         return Err(WSAEINVAL);
     }
-    Ok((proxy, Duration::from_millis(millis as u64), credentials))
+    Ok((
+        proxy,
+        Duration::from_millis(millis as u64),
+        credentials,
+        proxy_dns,
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn winsocks5_init() -> i32 {
     std::panic::catch_unwind(|| {
-        let mut values: [Option<String>; 5] = Default::default();
+        let mut values: [Option<String>; 6] = Default::default();
         for (slot, name) in values.iter_mut().zip([
             "SOCKS5_PROXY_ADDRESS",
             "SOCKS5_PROXY_PORT",
             "SOCKS5_PROXY_TIMEOUT",
             "SOCKS5_PROXY_LOGIN",
             "SOCKS5_PROXY_PASSWORD",
+            "SOCKS5_PROXY_DNS",
         ]) {
             *slot = match std::env::var(name) {
                 Ok(value) => Some(value),
@@ -749,7 +771,9 @@ pub extern "system" fn winsocks5_init() -> i32 {
             };
         }
         match parse_environment(values) {
-            Ok((proxy, timeout, credentials)) => install_config(proxy, timeout, credentials),
+            Ok((proxy, timeout, credentials, proxy_dns)) => {
+                install_config(proxy, timeout, credentials, proxy_dns)
+            }
             Err(e) => e,
         }
     })
@@ -762,10 +786,12 @@ mod environment_tests {
 
     #[test]
     fn environment_defaults_validation_and_timeout_units() {
-        let (proxy, timeout, auth) = parse_environment([None, None, None, None, None]).unwrap();
+        let (proxy, timeout, auth, proxy_dns) =
+            parse_environment([None, None, None, None, None, None]).unwrap();
         assert_eq!(proxy, "127.0.0.1:12334".parse().unwrap());
         assert_eq!(timeout, Duration::from_secs(30));
         assert!(auth.is_none());
+        assert!(proxy_dns);
         let values = || {
             [
                 Some("127.0.0.1".into()),
@@ -773,11 +799,19 @@ mod environment_tests {
                 Some("5".into()),
                 Some("user".into()),
                 Some("pass".into()),
+                None,
             ]
         };
-        let (_, timeout, auth) = parse_environment(values()).unwrap();
+        let (_, timeout, auth, proxy_dns) = parse_environment(values()).unwrap();
         assert_eq!(timeout, Duration::from_secs(5));
         assert_eq!(auth.unwrap().username, b"user");
+        assert!(proxy_dns);
+        for (value, expected) in [("1", true), ("0", false)] {
+            let mut input = values();
+            input[5] = Some(value.into());
+            let (_, _, _, proxy_dns) = parse_environment(input).unwrap();
+            assert_eq!(proxy_dns, expected);
+        }
         for (input, expected) in [
             ("::1", "[::1]:19081"),
             ("fe80::1%12", "[fe80::1%12]:19081"),
@@ -802,6 +836,9 @@ mod environment_tests {
             (2, "bad"),
             (3, ""),
             (4, ""),
+            (5, "2"),
+            (5, "true"),
+            (5, ""),
         ] {
             let mut input = values();
             input[index] = Some(bad.into());
