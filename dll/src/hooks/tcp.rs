@@ -78,6 +78,12 @@ pub(super) fn start(
     let mut sockets = SOCKETS.lock().unwrap();
     let entry = entry_locked(&mut sockets, s)?;
     check_phase(&entry.lock().unwrap())?;
+    let borrowed = unsafe { BorrowedSocket::borrow_raw(s as _) };
+    match SockRef::from(&borrowed).peer_addr() {
+        Ok(_) => return Err(WSAEISCONN),
+        Err(e) if e.raw_os_error() == Some(WSAENOTCONN) => {}
+        Err(e) => return Err(error(e)),
+    }
     let family = SocketFamily::of(s)?;
     family.check_destination(addr)?;
     let proxy = family.transport_address(config().proxy)?;

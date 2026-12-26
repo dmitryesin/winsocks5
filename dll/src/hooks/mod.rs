@@ -25,6 +25,7 @@ use windows_sys::Win32::{
     System::{IO::*, LibraryLoader::*, Threading::*},
 };
 use winsocks5_core::{Address, Credentials, Socks5Client};
+mod apc;
 mod completion;
 mod ready;
 mod tcp;
@@ -81,7 +82,10 @@ pub(super) mod test_gate {
     pub(super) const WSA_IOCTL: u8 = 4;
     pub(super) const IOCP_ASSOCIATE: u8 = 5;
     pub(super) const CANCEL_LOOKUP: u8 = 6;
+    pub(super) const OVERLAPPED_NOTIFY: u8 = 7;
     pub(super) static CANCEL_SOCKET: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    pub(super) static NOTIFY_ADDRESS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
     pub(super) fn install(site: u8, hook: Hook) {

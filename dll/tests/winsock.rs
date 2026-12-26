@@ -3,7 +3,10 @@ use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::windows::{ffi::OsStrExt, io::AsRawSocket},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
+    },
     ptr::{null, null_mut},
     sync::mpsc,
     thread,
@@ -176,15 +179,9 @@ fn event_select(l: &TcpListener) {
     exchange(sock, false);
     server.join().unwrap();
 }
-fn connect_ex(l: &TcpListener, reply: u8) {
-    let server = proxy(l, 1, reply);
-    let sock = tcp_socket();
-    sock.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())
-        .unwrap();
-    let s = sock.as_raw_socket() as SOCKET;
-    let addr = SockAddr::from(TARGET);
+fn connect_ex_fn(s: SOCKET) -> LPFN_CONNECTEX {
+    let mut func = None;
     unsafe {
-        let mut func: LPFN_CONNECTEX = None;
         assert_eq!(
             WSAIoctl(
                 s,
@@ -199,9 +196,86 @@ fn connect_ex(l: &TcpListener, reply: u8) {
             ),
             0
         );
+    }
+    func
+}
+
+fn repeated_tcp_connect_preserves_direct_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(direct).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    client.set_read_timeout(Some(TIME)).unwrap();
+    peer.set_read_timeout(Some(TIME)).unwrap();
+    let s = client.as_raw_socket() as SOCKET;
+    let addr = SockAddr::from(TARGET);
+
+    for api in ["connect", "WSAConnect", "ConnectEx"] {
+        unsafe {
+            let rc = match api {
+                "connect" => connect(s, addr.as_ptr().cast(), addr.len()),
+                "WSAConnect" => WSAConnect(
+                    s,
+                    addr.as_ptr().cast(),
+                    addr.len(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                ),
+                _ => {
+                    let mut ov = OVERLAPPED::default();
+                    let rc = connect_ex_fn(s).unwrap()(
+                        s,
+                        addr.as_ptr().cast(),
+                        addr.len(),
+                        null(),
+                        0,
+                        null_mut(),
+                        &mut ov,
+                    );
+                    assert_eq!(rc, 0);
+                    assert_eq!(WSAGetLastError(), WSAEISCONN);
+                    assert_eq!(ov.Internal, 0);
+                    SOCKET_ERROR
+                }
+            };
+            assert_eq!(rc, SOCKET_ERROR, "{api}");
+            assert_eq!(WSAGetLastError(), WSAEISCONN, "{api}");
+        }
+        assert_eq!(client.peer_addr().unwrap(), direct, "{api}");
+        peer.write_all(b"ping").unwrap();
+        let mut payload = [0; 4];
+        client.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"ping", "{api}");
+        client.write_all(b"pong").unwrap();
+        peer.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"pong", "{api}");
+    }
+}
+
+fn connect_ex(l: &TcpListener, reply: u8, with_event: bool) {
+    let server = proxy(l, 1, reply);
+    let sock = tcp_socket();
+    sock.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let s = sock.as_raw_socket() as SOCKET;
+    let addr = SockAddr::from(TARGET);
+    let func = connect_ex_fn(s);
+    unsafe {
         let port = CreateIoCompletionPort(s as _, null_mut(), 77, 1);
         assert!(!port.is_null());
-        let mut ov = OVERLAPPED::default();
+        let event = with_event.then(|| {
+            let handle = WSACreateEvent() as HANDLE;
+            assert!(!handle.is_null());
+            OwnedHandle::from_raw_handle(handle)
+        });
+        let mut ov = OVERLAPPED {
+            hEvent: event
+                .as_ref()
+                .map_or(null_mut(), OwnedHandle::as_raw_handle),
+            ..Default::default()
+        };
         assert_eq!(
             func.unwrap()(
                 s,
@@ -225,6 +299,12 @@ fn connect_ex(l: &TcpListener, reply: u8) {
             GetLastError()
         );
         assert_eq!(done, &raw mut ov);
+        if let Some(event) = &event {
+            assert_eq!(
+                WaitForSingleObject(event.as_raw_handle(), 1000),
+                WAIT_OBJECT_0
+            );
+        }
         if reply != 0 {
             assert_eq!(ov.Internal as i32, STATUS_CONNECTION_REFUSED);
             assert_eq!((bytes, key), (0, 77));
@@ -1290,6 +1370,7 @@ fn udp_control_disconnect(l: &TcpListener) {
 fn winsock_end_to_end() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     install(l.local_addr().unwrap().port());
+    repeated_tcp_connect_preserves_direct_connection();
     eprintln!("blocking TCP");
     let server = proxy(&l, 1, 0);
     let sock = tcp_socket();
@@ -1309,8 +1390,8 @@ fn winsock_end_to_end() {
     close_during_negotiation(&l);
     reuse_after_pending_close(&l);
     eprintln!("ConnectEx with IOCP");
-    connect_ex(&l, 0);
-    connect_ex(&l, 5);
+    connect_ex(&l, 0, false);
+    connect_ex(&l, 5, true);
     eprintln!("UDP");
     udp(&l, false, false);
     udp(&l, true, false);
