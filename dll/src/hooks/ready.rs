@@ -74,7 +74,7 @@ pub(super) fn ioctl(s: SOCKET, cmd: i32, arg: *mut u32) -> i32 {
     let rc = unsafe { ioctlsocket(s, cmd, arg) };
     if rc == 0 && cmd == FIONBIO && !arg.is_null() {
         #[cfg(test)]
-        test_gate::reach(test_gate::READY_IOCTL);
+        test_gate::reach_for(test_gate::READY_IOCTL, s);
         if let Ok(entry) = entry_locked(&mut sockets, s) {
             entry.lock().unwrap().nonblocking = unsafe { *arg } != 0;
         }
@@ -107,7 +107,7 @@ pub(super) fn wsa_ioctl(
         let rc = unsafe { WSAIoctl(s, cmd, input, size, out, len, count, ov, cb) };
         if rc == 0 {
             #[cfg(test)]
-            test_gate::reach(test_gate::WSA_IOCTL);
+            test_gate::reach_for(test_gate::WSA_IOCTL, s);
             if let Ok(entry) = entry_locked(&mut sockets, s) {
                 entry.lock().unwrap().nonblocking =
                     unsafe { input.cast::<u32>().read_unaligned() } != 0;
@@ -391,8 +391,9 @@ mod tests {
         let entry = state(s).unwrap();
         let (hook_tx, hook_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        test_gate::install(
+        test_gate::install_for(
             site,
+            s,
             Box::new(move || {
                 hook_tx.send(()).unwrap();
                 release_rx.recv().unwrap();

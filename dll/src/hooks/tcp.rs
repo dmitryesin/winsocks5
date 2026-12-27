@@ -121,8 +121,7 @@ pub(super) fn start(
         })
         .is_err()
     {
-        finish(s, &entry, addr, Err(WSAENOBUFS));
-        return Err(WSAENOBUFS);
+        return finish(s, &entry, addr, None, Err(WSAENOBUFS));
     }
     Err(pending)
 }
@@ -231,25 +230,40 @@ fn run(
         )?;
         transport.write_all(initial)
     };
-    let result = negotiate()
-        .and(stream.set_nonblocking(entry.lock().unwrap().nonblocking))
-        .map_err(error);
-    if result.is_err() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    }
-    finish(s, entry, addr, result);
-    result
+    finish(s, entry, addr, Some(&stream), negotiate().map_err(error))
 }
 
-fn finish(s: SOCKET, entry: &Entry, addr: SocketAddr, result: Result<()>) {
+fn finish(
+    s: SOCKET,
+    entry: &Entry,
+    addr: SocketAddr,
+    stream: Option<&TcpStream>,
+    result: Result<()>,
+) -> Result<()> {
     let sockets = SOCKETS.lock().unwrap();
     if sockets
         .get(&s)
         .is_none_or(|current| !Arc::ptr_eq(current, entry))
     {
-        return;
+        drop(sockets);
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        return Err(result.err().unwrap_or(WSA_OPERATION_ABORTED));
     }
     let mut st = entry.lock().unwrap();
+    let result = if let Some(stream) = stream {
+        let restored = stream.set_nonblocking(st.nonblocking).map_err(error);
+        let result = result.and(restored);
+        #[cfg(test)]
+        test_gate::reach_for(test_gate::TCP_RESTORE_MODE, s);
+        if result.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        result
+    } else {
+        result
+    };
     let err = result.err().unwrap_or(0);
     st.phase = if err == 0 {
         Phase::Connected(addr)
@@ -258,4 +272,103 @@ fn finish(s: SOCKET, entry: &Entry, addr: SocketAddr, result: Result<()>) {
     };
     st.error = err;
     st.notification.resume(s, &mut st, err);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, os::windows::io::IntoRawSocket, sync::mpsc};
+
+    #[test]
+    fn fionbio_during_tcp_completion_updates_the_native_socket() {
+        for nonblocking in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(remote).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            client.set_nonblocking(true).unwrap();
+            let stream = client.try_clone().unwrap();
+            let s = client.as_raw_socket() as SOCKET;
+            let entry = state(s).unwrap();
+            {
+                let mut st = entry.lock().unwrap();
+                st.nonblocking = !nonblocking;
+                st.phase = Phase::Pending;
+            }
+
+            let (reached_tx, reached_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            test_gate::install_for(
+                test_gate::TCP_RESTORE_MODE,
+                s,
+                Box::new(move || {
+                    reached_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }),
+            );
+
+            thread::scope(move |scope| {
+                let worker = scope.spawn(move || finish(s, &entry, remote, Some(&stream), Ok(())));
+                reached_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let (started_tx, started_rx) = mpsc::channel();
+                let (mode_tx, mode_rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let mut mode = u32::from(nonblocking);
+                    started_tx.send(()).unwrap();
+                    let rc = if nonblocking {
+                        ready::ioctl(s, FIONBIO, &mut mode)
+                    } else {
+                        ready::wsa_ioctl(
+                            s,
+                            FIONBIO as u32,
+                            (&raw const mode).cast(),
+                            4,
+                            null_mut(),
+                            0,
+                            &mut 0,
+                            null_mut(),
+                            None,
+                        )
+                    };
+                    mode_tx.send(rc).unwrap();
+                });
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let before_finish = mode_rx.recv_timeout(Duration::from_millis(100));
+                release_tx.send(()).unwrap();
+                let mode_result =
+                    before_finish.or_else(|_| mode_rx.recv_timeout(Duration::from_secs(2)));
+                worker.join().unwrap().unwrap();
+                assert_eq!(mode_result.unwrap(), 0);
+
+                let mut data = [0];
+                let empty_read = client.read(&mut data).unwrap_err().raw_os_error();
+                peer.write_all(b"x").unwrap();
+                let ready = unsafe {
+                    let mut fd = WSAPOLLFD {
+                        fd: s,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    WSAPoll(&mut fd, 1, 2000)
+                };
+                assert_eq!(ready, 1);
+                let bytes = client.read(&mut data).unwrap();
+                assert_eq!(close(client.into_raw_socket() as SOCKET), 0);
+                assert_eq!(
+                    empty_read,
+                    Some(if nonblocking {
+                        WSAEWOULDBLOCK
+                    } else {
+                        WSAETIMEDOUT
+                    })
+                );
+                assert_eq!((bytes, data), (1, [b'x']));
+                assert_eq!(before_finish, Err(mpsc::RecvTimeoutError::Timeout));
+            });
+        }
+    }
 }

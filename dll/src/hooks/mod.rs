@@ -76,24 +76,32 @@ static SOCKETS: LazyLock<Mutex<HashMap<SOCKET, Entry>>> = LazyLock::new(Default:
 pub(super) mod test_gate {
     use super::*;
     type Hook = Box<dyn FnOnce() + Send>;
-    static HOOKS: LazyLock<Mutex<HashMap<u8, Hook>>> = LazyLock::new(Default::default);
+    static HOOKS: LazyLock<Mutex<HashMap<(u8, SOCKET), Hook>>> = LazyLock::new(Default::default);
     pub(super) const UDP_SUBMIT: u8 = 2;
     pub(super) const READY_IOCTL: u8 = 3;
     pub(super) const WSA_IOCTL: u8 = 4;
     pub(super) const IOCP_ASSOCIATE: u8 = 5;
     pub(super) const CANCEL_LOOKUP: u8 = 6;
     pub(super) const OVERLAPPED_NOTIFY: u8 = 7;
+    pub(super) const TCP_RESTORE_MODE: u8 = 8;
     pub(super) static CANCEL_SOCKET: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     pub(super) static NOTIFY_ADDRESS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
-
     pub(super) fn install(site: u8, hook: Hook) {
-        HOOKS.lock().unwrap().insert(site, hook);
+        install_for(site, 0, hook);
     }
 
     pub(super) fn reach(site: u8) {
-        let hook = HOOKS.lock().unwrap().remove(&site);
+        reach_for(site, 0);
+    }
+
+    pub(super) fn install_for(site: u8, s: SOCKET, hook: Hook) {
+        HOOKS.lock().unwrap().insert((site, s), hook);
+    }
+
+    pub(super) fn reach_for(site: u8, s: SOCKET) {
+        let hook = HOOKS.lock().unwrap().remove(&(site, s));
         if let Some(hook) = hook {
             hook();
         }
