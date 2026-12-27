@@ -5,7 +5,18 @@
 use super::*;
 use apc::Apc;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::AtomicUsize;
+use std::sync::{
+    RwLock, Weak,
+    atomic::{AtomicI32, AtomicU32, AtomicUsize},
+};
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+
+static FIRST_IOCP_FAILURE: AtomicI32 = AtomicI32::new(0);
+static FIRST_EVENT_FAILURE: AtomicU32 = AtomicU32::new(0);
+
+pub(super) struct CompletionPort(usize);
+type Ports = HashMap<usize, Weak<CompletionPort>>;
+static PORTS: LazyLock<RwLock<Ports>> = LazyLock::new(Default::default);
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -18,15 +29,62 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 }
 
+impl CompletionPort {
+    fn track(ports: &mut Ports, handle: usize) -> Arc<Self> {
+        if let Some(port) = ports.get(&handle).and_then(Weak::upgrade) {
+            return port;
+        }
+        let port = Arc::new(Self(handle));
+        ports.insert(handle, Arc::downgrade(&port));
+        port
+    }
+
+    fn post(&self, key: usize, address: usize, status: NTSTATUS, bytes: usize) -> NTSTATUS {
+        let ports = PORTS.read().unwrap();
+        if ports
+            .get(&self.0)
+            .is_none_or(|port| !ptr::eq(port.as_ptr(), self))
+        {
+            return STATUS_INVALID_HANDLE;
+        }
+        unsafe { NtSetIoCompletion(self.0 as HANDLE, key, address, status, bytes) }
+    }
+}
+
+impl Drop for CompletionPort {
+    fn drop(&mut self) {
+        let mut ports = PORTS.write().unwrap();
+        if ports
+            .get(&self.0)
+            .is_some_and(|port| ptr::eq(port.as_ptr(), self))
+        {
+            ports.remove(&self.0);
+        }
+    }
+}
+
 pub(super) fn associate(file: HANDLE, port: HANDLE, key: usize, threads: u32) -> HANDLE {
     let mut sockets = SOCKETS.lock().unwrap();
-    let result = unsafe { CreateIoCompletionPort(file, port, key, threads) };
-    let saved = unsafe { GetLastError() };
-    if !result.is_null() && file != INVALID_HANDLE_VALUE && kind(file as usize) != 0 {
+    let (result, saved, tracked) = {
+        let mut ports = PORTS.write().unwrap();
+        let result = unsafe { CreateIoCompletionPort(file, port, key, threads) };
+        let saved = unsafe { GetLastError() };
+        let tracked = if result.is_null() {
+            None
+        } else {
+            if port.is_null() {
+                ports.remove(&(result as usize));
+            }
+            (file != INVALID_HANDLE_VALUE && kind(file as usize) != 0)
+                .then(|| CompletionPort::track(&mut ports, result as usize))
+        };
+        (result, saved, tracked)
+    };
+    if let Some(tracked) = tracked {
         #[cfg(test)]
-        test_gate::reach(test_gate::IOCP_ASSOCIATE);
+        test_gate::reach_for(test_gate::IOCP_ASSOCIATE, file as SOCKET);
         if let Ok(entry) = entry_locked(&mut sockets, file as usize) {
-            entry.lock().unwrap().port = Some((result as usize, key));
+            entry.lock().unwrap().port = Some((tracked, key));
         }
     }
     drop(sockets);
@@ -107,6 +165,15 @@ pub(super) fn get_result(
         }
     }
     unsafe { WSAGetOverlappedResult(s, ov, count, wait, flags) }
+}
+
+fn debug_delivery_error(api: &str, code: u32) {
+    let message: Vec<u16> =
+        format!("winsocks5: {api} could not deliver a completion notification (0x{code:08X})\n")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+    unsafe { OutputDebugStringW(message.as_ptr()) };
 }
 
 pub(super) struct Operation {
@@ -205,20 +272,39 @@ impl Operation {
         if test_gate::NOTIFY_ADDRESS.load(Ordering::Acquire) == self.address {
             test_gate::reach(test_gate::OVERLAPPED_NOTIFY);
         }
+        let mut iocp_status = STATUS_SUCCESS;
+        let mut event_error = 0;
         if let Some(apc) = self.apc.take() {
             apc.queue(code as u32, bytes as u32, self.address, flags);
         } else {
             if !self.suppress_port
-                && let Some((port, key)) = st.port
+                && let Some((port, key)) = &st.port
             {
-                unsafe { NtSetIoCompletion(port as HANDLE, key, self.address, nt, bytes) };
+                iocp_status = port.post(*key, self.address, nt, bytes);
             }
-            if let Some(event) = &self.event {
-                unsafe { SetEvent(event.as_raw_handle()) };
+            if let Some(event) = &self.event
+                && unsafe { SetEvent(event.as_raw_handle()) } == 0
+            {
+                event_error = unsafe { GetLastError() };
             }
         }
         st.pending.remove(&self.address);
         st.completed.notify_all();
+        drop(st);
+        if iocp_status < 0
+            && FIRST_IOCP_FAILURE
+                .compare_exchange(0, iocp_status, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            debug_delivery_error("IOCP", iocp_status as u32);
+        }
+        if event_error != 0
+            && FIRST_EVENT_FAILURE
+                .compare_exchange(0, event_error, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            debug_delivery_error("SetEvent", event_error);
+        }
     }
 }
 impl Drop for Operation {
@@ -242,6 +328,95 @@ mod tests {
     use socket2::{Domain, Socket, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn failed_iocp_post_preserves_the_io_result() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let event = unsafe { WSACreateEvent() } as HANDLE;
+        assert!(!event.is_null());
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let entry = state(s).unwrap();
+        let mut ov = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..Default::default()
+        };
+        let op = Operation::new(&entry, &mut ov, None).unwrap();
+        let port =
+            CompletionPort::track(&mut PORTS.write().unwrap(), event.as_raw_handle() as usize);
+        entry.lock().unwrap().port = Some((port, 7));
+        op.finish(Ok(7), 0);
+
+        let mut bytes = 0;
+        let mut flags = 0;
+        let rc = get_result(s, &ov, &mut bytes, 0, &mut flags);
+        let event_state = unsafe { WaitForSingleObject(event.as_raw_handle(), 0) };
+        assert_eq!(close(s), 0);
+        assert_eq!((rc, bytes, flags), (1, 7, 0));
+        assert_eq!(event_state, WAIT_OBJECT_0);
+        assert_eq!(
+            FIRST_IOCP_FAILURE.load(Ordering::Acquire),
+            STATUS_OBJECT_TYPE_MISMATCH
+        );
+    }
+
+    #[test]
+    fn iocp_reuse_does_not_notify_the_replacement_port() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let port = associate(s as HANDLE, null_mut(), 7, 1);
+        assert!(!port.is_null());
+        let old = lookup(s).unwrap().lock().unwrap().port.clone().unwrap().0;
+        assert_ne!(unsafe { CloseHandle(port) }, 0);
+        assert_eq!(close(s), 0);
+
+        let mut ports = Vec::new();
+        let mut reused = false;
+        for _ in 0..512 {
+            let new = associate(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
+            assert!(!new.is_null());
+            ports.push(unsafe { OwnedHandle::from_raw_handle(new) });
+            if new == port {
+                let mut ov = OVERLAPPED::default();
+                assert_eq!(
+                    old.post(7, &raw mut ov as usize, STATUS_SUCCESS, 17),
+                    STATUS_INVALID_HANDLE
+                );
+                let mut done = null_mut();
+                let mut key = 0;
+                let mut bytes = 0;
+                assert_eq!(
+                    unsafe { GetQueuedCompletionStatus(new, &mut bytes, &mut key, &mut done, 0) },
+                    0
+                );
+                assert_eq!(unsafe { GetLastError() }, WAIT_TIMEOUT);
+                assert!(done.is_null());
+
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+                let s = socket.into_raw_socket() as SOCKET;
+                assert_eq!(associate(s as HANDLE, new, 9, 0), new);
+                let entry = lookup(s).unwrap();
+                let op = Operation::new(&entry, &mut ov, None).unwrap();
+                drop(old);
+                op.finish(Ok(5), 0);
+                assert_eq!(
+                    unsafe { GetQueuedCompletionStatus(new, &mut bytes, &mut key, &mut done, 0) },
+                    1
+                );
+                assert_eq!((bytes, key, done), (5, 9, &raw mut ov));
+                assert_eq!(close(s), 0);
+                drop(entry);
+                assert!(!PORTS.read().unwrap().contains_key(&(new as usize)));
+                reused = true;
+                break;
+            }
+        }
+        if reused {
+            eprintln!("Reused an IOCP handle and confirmed its new queue stayed empty");
+        } else {
+            eprintln!("The old port handle was not reused in 512 attempts");
+        }
+    }
 
     #[test]
     fn apc_payload_is_released_when_target_thread_exits() {
@@ -365,8 +540,9 @@ mod tests {
         let entry = state(s).unwrap();
         let (hook_tx, hook_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        test_gate::install(
+        test_gate::install_for(
             test_gate::IOCP_ASSOCIATE,
+            s,
             Box::new(move || {
                 hook_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
@@ -401,7 +577,10 @@ mod tests {
         assert_ne!(port, 0, "CreateIoCompletionPort failed");
         assert_eq!(close_result, Some(0));
         let st = entry.lock().unwrap();
-        assert_eq!(st.port, Some((port, 7)));
+        assert_eq!(
+            st.port.as_ref().map(|(tracked, key)| (tracked.0, *key)),
+            Some((port, 7))
+        );
         assert!(st.closed);
         drop(st);
         assert_ne!(unsafe { CloseHandle(port as HANDLE) }, 0);

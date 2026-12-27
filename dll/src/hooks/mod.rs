@@ -65,7 +65,7 @@ struct State {
     events: i32,
     error: i32,
     udp: Arc<udp::Session>,
-    port: Option<(usize, usize)>,
+    port: Option<(Arc<completion::CompletionPort>, usize)>,
     pending: HashMap<usize, Arc<AtomicBool>>,
     completed: Arc<Condvar>,
 }
