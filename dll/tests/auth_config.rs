@@ -74,6 +74,7 @@ fn authenticated_tcp_udp_and_rejection() {
             listener.local_addr().unwrap().port().to_string(),
         )
         .env("SOCKS5_PROXY_TIMEOUT", "5")
+        .env("SOCKS5_PROXY_DNS", "1")
         .env("SOCKS5_PROXY_LOGIN", "user")
         .env("SOCKS5_PROXY_PASSWORD", "pass");
         if reject {

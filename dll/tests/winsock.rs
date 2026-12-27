@@ -23,7 +23,7 @@ const TARGET: SocketAddr = SocketAddr::new(
     443,
 );
 
-fn install(port: u16) {
+fn install(proxy: SocketAddr) {
     let install = if let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") {
         let path: Vec<_> = path.encode_wide().chain([0]).collect();
         unsafe {
@@ -37,14 +37,16 @@ fn install(port: u16) {
     } else {
         winsocks5::winsocks5_init
     };
-    common::configure(0, 3);
+    let mut invalid_proxy = proxy;
+    invalid_proxy.set_port(0);
+    common::configure(invalid_proxy, 3);
     assert_eq!(install(), WSAEINVAL);
-    common::configure(port, 3);
+    common::configure(proxy, 3);
     assert_eq!(install(), 0);
     assert_eq!(install(), 0);
-    common::configure(port, 4);
+    common::configure(proxy, 4);
     assert_eq!(install(), WSAEALREADY);
-    common::configure(port, 3);
+    common::configure(proxy, 3);
 }
 
 fn proxy(listener: &TcpListener, cmd: u8, reply: u8) -> thread::JoinHandle<()> {
@@ -1369,7 +1371,7 @@ fn udp_control_disconnect(l: &TcpListener) {
 #[test]
 fn winsock_end_to_end() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    install(l.local_addr().unwrap().port());
+    install(l.local_addr().unwrap());
     repeated_tcp_connect_preserves_direct_connection();
     eprintln!("blocking TCP");
     let server = proxy(&l, 1, 0);

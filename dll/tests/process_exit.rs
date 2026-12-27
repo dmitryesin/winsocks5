@@ -15,7 +15,7 @@ fn exit_during_negotiation_helper() {
         .unwrap()
         .parse()
         .unwrap();
-    common::configure(port, 5);
+    common::configure(SocketAddr::from(([127, 0, 0, 1], port)), 5);
     assert_eq!(winsocks5::winsocks5_init(), 0);
     let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     sock.set_nonblocking(true).unwrap();

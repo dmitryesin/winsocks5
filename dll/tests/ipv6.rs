@@ -1,3 +1,4 @@
+mod common;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     io::{Read, Write},
@@ -141,13 +142,7 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
     let target_v4: SocketAddr = "192.0.2.3:443".parse().unwrap();
     // This test binary has one test and installs hooks once per process.
-    unsafe {
-        std::env::set_var("SOCKS5_PROXY_ADDRESS", proxy.ip().to_string());
-        std::env::set_var("SOCKS5_PROXY_PORT", proxy.port().to_string());
-        std::env::set_var("SOCKS5_PROXY_TIMEOUT", "3");
-        std::env::remove_var("SOCKS5_PROXY_LOGIN");
-        std::env::remove_var("SOCKS5_PROXY_PASSWORD");
-    }
+    common::configure(proxy, 3);
     let (install, connect_via_proxy) = dll_functions();
     assert_eq!(install(), 0);
 

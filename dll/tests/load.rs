@@ -91,7 +91,7 @@ fn concurrent_pending_connections_release_resources() {
     assert!((1..=1000).contains(&rounds));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    common::configure(listener.local_addr().unwrap().port(), 10);
+    common::configure(listener.local_addr().unwrap(), 10);
     assert_eq!(winsocks5::winsocks5_init(), 0);
     let baseline = metrics();
     for count in [16usize, 64, 128] {

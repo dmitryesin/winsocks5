@@ -1,3 +1,4 @@
+mod common;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -93,13 +94,7 @@ fn tcp_and_udp_through_real_proxy() {
     assert_eq!(body, b"pong");
     eprintln!("SOCKS5 core UDP exchange passed");
     drop(association);
-    unsafe {
-        std::env::set_var("SOCKS5_PROXY_ADDRESS", proxy.ip().to_string());
-        std::env::set_var("SOCKS5_PROXY_PORT", proxy.port().to_string());
-        std::env::set_var("SOCKS5_PROXY_TIMEOUT", "5");
-        std::env::remove_var("SOCKS5_PROXY_LOGIN");
-        std::env::remove_var("SOCKS5_PROXY_PASSWORD");
-    }
+    common::configure(SocketAddr::V4(proxy), 5);
     assert_eq!(winsocks5::winsocks5_init(), 0);
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket
