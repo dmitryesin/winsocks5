@@ -141,6 +141,10 @@ impl Session {
     pub(super) fn has_datagrams(&self) -> bool {
         !self.receive.lock().unwrap().packets.is_empty()
     }
+
+    pub(super) fn uses_receive_queue(&self, s: SOCKET, phase: Phase) -> bool {
+        self.relay().is_some() || (matches!(phase, Phase::Connected(_)) && kind(s) == SOCK_DGRAM)
+    }
 }
 
 const MAX_UDP_DATAGRAM: usize = 65535;
@@ -290,14 +294,18 @@ fn native_datagram(s: SOCKET, packet: &mut [u8], flags: i32) -> Result<(usize, S
 
 pub(super) fn availability(s: SOCKET) -> Option<(Entry, Arc<Session>)> {
     let entry = lookup(s)?;
-    let (session, connected) = {
-        let st = entry.lock().unwrap();
-        (st.udp.clone(), matches!(st.phase, Phase::Connected(_)))
-    };
-    if session.relay().is_none() && (!connected || kind(s) != SOCK_DGRAM) {
+    let session = receive_session(s, &entry)?;
+    Some((entry, session))
+}
+
+pub(super) fn receive_session(s: SOCKET, entry: &Entry) -> Option<Arc<Session>> {
+    let st = entry.lock().unwrap();
+    if st.closed {
         return None;
     }
-    Some((entry, session))
+    let (session, phase) = (st.udp.clone(), st.phase);
+    drop(st);
+    session.uses_receive_queue(s, phase).then_some(session)
 }
 
 pub(super) fn available_bytes(s: SOCKET, session: &Session) -> Result<u32> {

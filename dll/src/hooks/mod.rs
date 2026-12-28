@@ -85,6 +85,7 @@ pub(super) mod test_gate {
     pub(super) const OVERLAPPED_NOTIFY: u8 = 7;
     pub(super) const TCP_RESTORE_MODE: u8 = 8;
     pub(super) const UDP_RECEIVE_WAIT: u8 = 9;
+    pub(super) const POLL_REVALIDATE: u8 = 10;
     pub(super) static CANCEL_SOCKET: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     pub(super) static NOTIFY_ADDRESS: std::sync::atomic::AtomicUsize =

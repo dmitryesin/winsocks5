@@ -248,6 +248,10 @@ fn readiness(s: SOCKET, writing: bool) -> Phase {
         return Phase::Idle;
     };
     let st = entry.lock().unwrap();
+    readiness_for(&st, writing)
+}
+
+fn readiness_for(st: &State, writing: bool) -> Phase {
     if writing && st.udp.starting() {
         Phase::Pending
     } else {
@@ -307,27 +311,65 @@ fn wait_remaining(start: Instant, limit: Option<Duration>) -> Duration {
     limit.map_or(Duration::MAX, |limit| limit.saturating_sub(start.elapsed()))
 }
 
+fn revalidate_poll_entries(
+    entries: &mut [Option<Entry>],
+    indices: &[usize],
+    native: &mut [WSAPOLLFD],
+) {
+    let sockets = SOCKETS.lock().unwrap();
+    for (&index, fd) in indices.iter().zip(native) {
+        let current = sockets.get(&fd.fd);
+        if let Some(original) = &entries[index] {
+            if current.is_none_or(|current| !Arc::ptr_eq(current, original)) {
+                fd.revents = POLLNVAL;
+            }
+        } else if fd.events & POLLRDNORM != 0 {
+            entries[index] = current.cloned();
+        }
+    }
+}
+
 fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
     let start = Instant::now();
     let limit = (timeout_ms >= 0).then(|| Duration::from_millis(timeout_ms as u64));
     let mut native = Vec::with_capacity(fds.len());
     let mut indices = Vec::with_capacity(fds.len());
+    let mut entries = Vec::with_capacity(fds.len());
     loop {
         native.clear();
         indices.clear();
+        entries.clear();
+        {
+            let sockets = SOCKETS.lock().unwrap();
+            entries.extend(fds.iter().map(|fd| sockets.get(&fd.fd).cloned()));
+        }
         let mut pending = false;
-        for (index, fd) in fds.iter_mut().enumerate() {
+        for (index, (fd, entry)) in fds.iter_mut().zip(&entries).enumerate() {
             fd.revents = 0;
-            match readiness(fd.fd, fd.events & POLLOUT != 0) {
+            let (phase, session) = match entry {
+                Some(entry) => {
+                    let st = entry.lock().unwrap();
+                    if st.closed {
+                        fd.revents = POLLNVAL;
+                        continue;
+                    }
+                    let phase = readiness_for(&st, fd.events & POLLOUT != 0);
+                    let session = (fd.events & POLLRDNORM != 0
+                        && !matches!(phase, Phase::Pending | Phase::Failed(_)))
+                    .then(|| st.udp.clone());
+                    (phase, session)
+                }
+                None => (Phase::Idle, None),
+            };
+            match phase {
                 Phase::Pending => pending = true,
                 Phase::Failed(_) => fd.revents = POLLERR | POLLHUP | POLLWRNORM,
                 _ => {
                     native.push(*fd);
                     indices.push(index);
-                    if fd.events & POLLRDNORM != 0
-                        && let Some((_, session)) = udp::availability(fd.fd)
-                        && session.has_datagrams()
-                    {
+                    if session.is_some_and(|session| {
+                        session.uses_receive_queue(fd.fd, phase) && session.has_datagrams()
+                    }) {
                         fd.revents = POLLRDNORM;
                     }
                 }
@@ -348,10 +390,20 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
             if unsafe { WSAPoll(native.as_mut_ptr(), native.len() as u32, timeout) } < 0 {
                 return SOCKET_ERROR;
             }
+            #[cfg(test)]
+            for fd in &native {
+                test_gate::reach_for(test_gate::POLL_REVALIDATE, fd.fd);
+            }
+            revalidate_poll_entries(&mut entries, &indices, &mut native);
             for (&index, fd) in indices.iter().zip(&native) {
                 let mut events = fd.revents;
+                if events & POLLNVAL != 0 {
+                    fds[index].revents = events;
+                    continue;
+                }
                 if fd.events & POLLRDNORM != 0
-                    && let Some((_, session)) = udp::availability(fd.fd)
+                    && let Some(entry) = &entries[index]
+                    && let Some(session) = udp::receive_session(fd.fd, entry)
                 {
                     if events & POLLRDNORM != 0 {
                         match udp::queued_readable(fd.fd, &session) {
@@ -558,6 +610,101 @@ mod tests {
     use socket2::{Domain, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn udp_poll_rejects_replaced_socket_state() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s = receiver.as_raw_socket() as SOCKET;
+        let peer = sender.local_addr().unwrap();
+        let original = state(s).unwrap();
+        original.lock().unwrap().phase = Phase::Connected(peer);
+        sender
+            .send_to(b"packet", receiver.local_addr().unwrap())
+            .unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        test_gate::install_for(
+            test_gate::POLL_REVALIDATE,
+            s,
+            Box::new(move || {
+                ready_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            }),
+        );
+        let waiter = thread::spawn(move || {
+            let mut fd = WSAPOLLFD {
+                fd: s,
+                events: POLLRDNORM,
+                revents: 0,
+            };
+            let count = poll(&mut fd, 1, 2000);
+            (count, fd.revents)
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let replacement = Entry::default();
+        replacement.lock().unwrap().phase = Phase::Connected(peer);
+        SOCKETS.lock().unwrap().insert(s, replacement);
+        resume_tx.send(()).unwrap();
+        let result = waiter.join().unwrap();
+        SOCKETS.lock().unwrap().remove(&s);
+
+        assert_eq!(result, (1, POLLNVAL));
+        let mut data = [0; 8];
+        let received = receiver.recv(&mut data).unwrap();
+        assert_eq!(&data[..received], b"packet");
+    }
+
+    #[test]
+    fn udp_poll_observes_state_registered_during_wait() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s = receiver.as_raw_socket() as SOCKET;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        test_gate::install_for(
+            test_gate::POLL_REVALIDATE,
+            s,
+            Box::new(move || {
+                ready_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            }),
+        );
+        let waiter = thread::spawn(move || {
+            let mut fd = WSAPOLLFD {
+                fd: s,
+                events: POLLRDNORM,
+                revents: 0,
+            };
+            let count = poll(&mut fd, 1, 0);
+            (count, fd.revents)
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let entry = state(s).unwrap();
+        entry.lock().unwrap().phase = Phase::Connected(sender.local_addr().unwrap());
+        sender
+            .send_to(b"packet", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut fd = WSAPOLLFD {
+            fd: s,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        let native_result = unsafe { WSAPoll(&mut fd, 1, 2000) };
+        let mut available = 0;
+        let ioctl_result = ioctl(s, FIONREAD, &mut available);
+        resume_tx.send(()).unwrap();
+        let result = waiter.join().unwrap();
+        SOCKETS.lock().unwrap().remove(&s);
+
+        assert_eq!(native_result, 1);
+        assert_eq!((ioctl_result, available), (0, 6));
+        assert_eq!(result, (1, POLLRDNORM));
+    }
 
     fn serializes_descriptor_update(
         site: u8,
