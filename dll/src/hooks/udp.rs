@@ -90,6 +90,7 @@ impl Queue {
 #[derive(Default)]
 pub(super) struct Session {
     relay: OnceLock<Result<(TcpStream, SocketAddr)>>,
+    address_family: OnceLock<i32>,
     starting: AtomicBool,
     pub(super) closed: AtomicBool,
     sends: Arc<Queue>,
@@ -110,23 +111,32 @@ impl Session {
         }
         let (control, relay) = self
             .relay
-            .get_or_init(|| config().client.udp_relay().map_err(error))
+            .get_or_init(|| {
+                let (control, relay) = config().client.udp_relay().map_err(error)?;
+                control.set_nonblocking(true).map_err(error)?;
+                Ok((control, relay))
+            })
             .as_ref()
             .map_err(|e| *e)?;
         if self.closed.load(Ordering::Acquire) {
             return Err(WSA_OPERATION_ABORTED);
         }
-        let mut fd = WSAPOLLFD {
-            fd: control.as_raw_socket() as _,
-            events: POLLIN,
-            revents: 0,
-        };
-        match unsafe { WSAPoll(&mut fd, 1, 0) } {
-            0 => Ok(*relay),
-            SOCKET_ERROR => Err(last()),
-            _ => Err(WSAECONNRESET),
-        }
+        check_control(control)?;
+        Ok(*relay)
     }
+
+    fn socket_family(&self, s: SOCKET) -> Result<SocketFamily> {
+        let family = if let Some(&family) = self.address_family.get() {
+            family
+        } else {
+            let family = SocketFamily::address_family(s)?;
+            let _ = self.address_family.set(family);
+            family
+        };
+        // The address family is immutable. IPv6-only mode remains a socket option.
+        SocketFamily::from_address_family(s, family)
+    }
+
     fn relay(&self) -> Option<SocketAddr> {
         self.relay.get()?.as_ref().ok().map(|(_, addr)| *addr)
     }
@@ -144,6 +154,25 @@ impl Session {
 
     pub(super) fn uses_receive_queue(&self, s: SOCKET, phase: Phase) -> bool {
         self.relay().is_some() || (matches!(phase, Phase::Connected(_)) && kind(s) == SOCK_DGRAM)
+    }
+}
+
+fn check_control(control: &TcpStream) -> Result<()> {
+    let saved = last();
+    let mut byte = 0;
+    if unsafe { recv(control.as_raw_socket() as _, &mut byte, 1, MSG_PEEK) } != SOCKET_ERROR {
+        // The control connection must stay open and idle after UDP ASSOCIATE.
+        return Err(WSAECONNRESET);
+    }
+    match last() {
+        WSAEWOULDBLOCK => {
+            unsafe { WSASetLastError(saved) };
+            Ok(())
+        }
+        WSAECONNABORTED | WSAECONNRESET | WSAENETRESET | WSAENOTCONN | WSAESHUTDOWN => {
+            Err(WSAECONNRESET)
+        }
+        err => Err(err),
     }
 }
 
@@ -200,7 +229,7 @@ impl DatagramQueue {
         with_receive_buffer(|packet| {
             for _ in 0..MAX_QUEUED_PACKETS {
                 match native_datagram(s, packet, 0).and_then(|(count, source)| {
-                    incoming(s, session.relay(), self.peer, source, &packet[..count])
+                    incoming(s, session, self.peer, source, &packet[..count])
                 }) {
                     Ok(Some((body, source))) => {
                         // A consuming receive with an empty queue can copy the packet in place.
@@ -234,17 +263,18 @@ impl DatagramQueue {
 
 fn incoming<'a>(
     s: SOCKET,
-    relay: Option<SocketAddr>,
+    session: &Session,
     peer: Option<SocketAddr>,
     source: SocketAddr,
     packet: &'a [u8],
 ) -> Result<Option<(&'a [u8], SocketAddr)>> {
+    let relay = session.relay();
     let datagram =
         if relay.is_some_and(|relay| canonical_address(relay) == canonical_address(source)) {
             let (body, Address::Ip(sender)) = decode_udp(packet).map_err(|_| WSAEINVAL)? else {
                 return Err(WSAEAFNOSUPPORT);
             };
-            (body, SocketFamily::of(s)?.transport_address(sender)?)
+            (body, session.socket_family(s)?.transport_address(sender)?)
         } else if peer.is_none() && (relay.is_none() || direct(source)) {
             (packet, source)
         } else {
@@ -319,13 +349,71 @@ pub(super) fn queued_readable(s: SOCKET, session: &Session) -> Result<bool> {
     receive.read_available(s, session, 1, None)?;
     Ok(!receive.packets.is_empty())
 }
-fn session(s: SOCKET) -> Result<(Arc<Session>, bool)> {
-    let owner = state(s)?;
-    let st = owner.lock().unwrap();
-    Ok((st.udp.clone(), st.nonblocking))
+struct DatagramState {
+    entry: Entry,
+    session: Arc<Session>,
+    nonblocking: bool,
 }
-fn gate(s: SOCKET) -> Result<Option<SocketAddr>> {
-    match phase(s) {
+
+struct SocketIo {
+    peer: Option<SocketAddr>,
+    kind: i32,
+    datagram: Option<DatagramState>,
+}
+impl SocketIo {
+    fn get(s: SOCKET) -> Result<Self> {
+        let Some(entry) = lookup(s) else {
+            return Ok(Self {
+                peer: None,
+                kind: 0,
+                datagram: None,
+            });
+        };
+        let st = entry.lock().unwrap();
+        let peer = io_peer(&st)?;
+        let kind = st.kind;
+        let datagram = (kind == SOCK_DGRAM).then(|| (st.udp.clone(), st.nonblocking));
+        drop(st);
+        Ok(Self {
+            peer,
+            kind,
+            datagram: datagram.map(|(session, nonblocking)| DatagramState {
+                entry,
+                session,
+                nonblocking,
+            }),
+        })
+    }
+
+    fn is_datagram(&self, s: SOCKET) -> bool {
+        self.kind == SOCK_DGRAM || (self.kind == 0 && kind(s) == SOCK_DGRAM)
+    }
+
+    fn into_datagram(self, s: SOCKET) -> Result<DatagramState> {
+        if let Some(datagram) = self.datagram {
+            return Ok(datagram);
+        }
+        let entry = state(s)?;
+        let st = entry.lock().unwrap();
+        io_peer(&st)?;
+        if st.kind != SOCK_DGRAM {
+            return Err(WSAENOTSOCK);
+        }
+        let (session, nonblocking) = (st.udp.clone(), st.nonblocking);
+        drop(st);
+        Ok(DatagramState {
+            entry,
+            session,
+            nonblocking,
+        })
+    }
+}
+
+fn io_peer(st: &State) -> Result<Option<SocketAddr>> {
+    if st.closed {
+        return Err(WSA_OPERATION_ABORTED);
+    }
+    match st.phase {
         Phase::Pending => Err(WSAEWOULDBLOCK),
         Phase::Failed(e) => Err(e),
         Phase::Connected(a) => Ok(Some(a)),
@@ -456,6 +544,7 @@ fn schedule<T>(
     s: SOCKET,
     ov: *mut OVERLAPPED,
     cb: Callback,
+    expected: Option<&Entry>,
     prepare: impl FnOnce(&State) -> Result<(Arc<Queue>, T)>,
     make_job: impl FnOnce(Socket, Operation, T) -> Box<dyn FnOnce() + Send>,
 ) -> Result<()>
@@ -463,6 +552,13 @@ where
     T: Send + 'static,
 {
     let mut sockets = SOCKETS.lock().unwrap();
+    if let Some(expected) = expected
+        && sockets
+            .get(&s)
+            .is_none_or(|entry| !Arc::ptr_eq(entry, expected))
+    {
+        return Err(WSA_OPERATION_ABORTED);
+    }
     let entry = entry_locked(&mut sockets, s)?;
     let (queue, data) = {
         let st = entry.lock().unwrap();
@@ -482,6 +578,7 @@ where
 
 fn submit_send(
     s: SOCKET,
+    io: SocketIo,
     p: *const WSABUF,
     n: u32,
     flags: u32,
@@ -489,7 +586,10 @@ fn submit_send(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> Result<usize> {
-    let family = SocketFamily::of(s)?;
+    let family = match &io.datagram {
+        Some(datagram) => datagram.session.socket_family(s)?,
+        None => SocketFamily::of(s)?,
+    };
     family.check_destination(peer)?;
     if p.is_null() || n == 0 {
         return Err(WSAEFAULT);
@@ -512,17 +612,27 @@ fn submit_send(
         }
     }
     if ov.is_null() {
-        let (session, nonblocking) = session(s)?;
-        transmit(s, &session, nonblocking, &packet, family, flags, None)?;
+        let datagram = io.into_datagram(s)?;
+        transmit(
+            s,
+            &datagram.session,
+            datagram.nonblocking,
+            &packet,
+            family,
+            flags,
+            None,
+        )?;
         return Ok(count);
     }
     schedule(
         s,
         ov,
         cb,
+        io.datagram.as_ref().map(|datagram| &datagram.entry),
         |st| {
-            if st.closed {
-                return Err(WSA_OPERATION_ABORTED);
+            io_peer(st)?;
+            if st.kind != SOCK_DGRAM {
+                return Err(WSAENOTSOCK);
             }
             let session = st.udp.clone();
             let queue = session.sends.clone();
@@ -550,23 +660,29 @@ fn submit_send(
     Err(WSA_IO_PENDING)
 }
 
-fn translated(s: SOCKET, to: *const SOCKADDR, len: i32) -> Result<Option<SocketAddr>> {
-    let connected = gate(s)?;
-    if kind(s) != SOCK_DGRAM {
+fn translated(s: SOCKET, to: *const SOCKADDR, len: i32) -> Result<Option<(SocketIo, SocketAddr)>> {
+    let io = SocketIo::get(s)?;
+    if !io.is_datagram(s) {
         return Ok(None);
     }
-    if to.is_null() {
-        return Ok(connected);
-    }
-    Ok(unsafe { address(to, len) }.filter(|a| !direct(*a) && !is_multicast(*a)))
+    let peer = if to.is_null() {
+        io.peer
+    } else {
+        unsafe { address(to, len) }.filter(|a| !direct(*a) && !is_multicast(*a))
+    };
+    Ok(peer.map(|peer| (io, peer)))
 }
 
 pub(super) fn send_to(s: SOCKET, p: *const u8, n: i32, f: i32, to: *const SOCKADDR, l: i32) -> i32 {
-    let peer = match translated(s, to, l) {
-        Ok(Some(a)) => a,
+    let (io, peer) = match translated(s, to, l) {
+        Ok(Some(translation)) => translation,
         Ok(None) => return unsafe { sendto(s, p, n, f, to, l) },
         Err(e) => return fail(e),
     };
+    send_datagram(s, io, peer, p, n, f)
+}
+
+fn send_datagram(s: SOCKET, io: SocketIo, peer: SocketAddr, p: *const u8, n: i32, f: i32) -> i32 {
     if n < 0 {
         return fail(WSAEINVAL);
     }
@@ -574,15 +690,17 @@ pub(super) fn send_to(s: SOCKET, p: *const u8, n: i32, f: i32, to: *const SOCKAD
         buf: p.cast_mut(),
         len: n as u32,
     };
-    submit_send(s, &buf, 1, f as u32, peer, null_mut(), None).map_or_else(fail, |n| n as i32)
+    submit_send(s, io, &buf, 1, f as u32, peer, null_mut(), None).map_or_else(fail, |n| n as i32)
 }
 pub(super) fn send_data(s: SOCKET, p: *const u8, n: i32, f: i32) -> i32 {
-    if matches!(phase(s), Phase::Idle)
-        || matches!(phase(s), Phase::Connected(_)) && kind(s) != SOCK_DGRAM
-    {
-        return unsafe { send(s, p, n, f) };
+    let io = match SocketIo::get(s) {
+        Ok(io) => io,
+        Err(e) => return fail(e),
+    };
+    match io.peer.filter(|_| io.is_datagram(s)) {
+        Some(peer) => send_datagram(s, io, peer, p, n, f),
+        None => unsafe { send(s, p, n, f) },
     }
-    send_to(s, p, n, f, ptr::null(), 0)
 }
 
 fn answer(result: Result<usize>, out: *mut u32) -> i32 {
@@ -608,7 +726,7 @@ pub(super) fn wsa_send_to(
     cb: Callback,
 ) -> i32 {
     match translated(s, to, l) {
-        Ok(Some(peer)) => answer(submit_send(s, p, n, f, peer, ov, cb), sent),
+        Ok(Some((io, peer))) => answer(submit_send(s, io, p, n, f, peer, ov, cb), sent),
         Ok(None) => unsafe { WSASendTo(s, p, n, sent, f, to, l, ov, cb) },
         Err(e) => fail(e),
     }
@@ -623,7 +741,7 @@ pub(super) fn wsa_send(
     cb: Callback,
 ) -> i32 {
     match translated(s, ptr::null(), 0) {
-        Ok(Some(peer)) => answer(submit_send(s, p, n, f, peer, ov, cb), sent),
+        Ok(Some((io, peer))) => answer(submit_send(s, io, p, n, f, peer, ov, cb), sent),
         Ok(None) => unsafe { WSASend(s, p, n, sent, f, ov, cb) },
         Err(e) => fail(e),
     }
@@ -660,7 +778,7 @@ impl Receive {
                 if native_readable(s, 0)? {
                     let result = with_receive_buffer(|packet| {
                         let (count, source) = native_datagram(s, packet, MSG_PEEK)?;
-                        incoming(s, session.relay(), None, source, &packet[..count])?
+                        incoming(s, &session, None, source, &packet[..count])?
                             .map(|(body, source)| self.copy(body, source, 0))
                             .transpose()
                     })?;
@@ -750,6 +868,7 @@ fn receive_timeout(s: SOCKET) -> Result<Option<Duration>> {
 
 fn submit_receive(
     s: SOCKET,
+    io: SocketIo,
     p: *const WSABUF,
     n: u32,
     flags: *mut u32,
@@ -762,12 +881,11 @@ fn submit_receive(
         return Err(WSAEFAULT);
     }
     if ov.is_null() {
-        let (session, nonblocking) = session(s)?;
-        gate(s)?;
+        let datagram = io.into_datagram(s)?;
         let mut request = Receive {
             original: s,
-            session,
-            nonblocking,
+            session: datagram.session,
+            nonblocking: datagram.nonblocking,
             buffers: buffers(p, n)?,
             from: from as usize,
             len: len as usize,
@@ -783,14 +901,11 @@ fn submit_receive(
         s,
         ov,
         cb,
+        io.datagram.as_ref().map(|datagram| &datagram.entry),
         |st| {
-            if st.closed {
-                return Err(WSA_OPERATION_ABORTED);
-            }
-            match st.phase {
-                Phase::Pending => return Err(WSAEWOULDBLOCK),
-                Phase::Failed(e) => return Err(e),
-                Phase::Connected(_) | Phase::Idle => {}
+            io_peer(st)?;
+            if st.kind != SOCK_DGRAM {
+                return Err(WSAENOTSOCK);
             }
             let session = st.udp.clone();
             let queue = session.reads.clone();
@@ -823,12 +938,22 @@ pub(super) fn recv_from(
     from: *mut SOCKADDR,
     l: *mut i32,
 ) -> i32 {
-    if let Err(e) = gate(s) {
-        return fail(e);
+    match SocketIo::get(s) {
+        Ok(io) if io.is_datagram(s) => recv_datagram(s, io, p, n, f, from, l),
+        Ok(_) => unsafe { recvfrom(s, p, n, f, from, l) },
+        Err(e) => fail(e),
     }
-    if kind(s) != SOCK_DGRAM {
-        return unsafe { recvfrom(s, p, n, f, from, l) };
-    }
+}
+
+fn recv_datagram(
+    s: SOCKET,
+    io: SocketIo,
+    p: *mut u8,
+    n: i32,
+    f: i32,
+    from: *mut SOCKADDR,
+    l: *mut i32,
+) -> i32 {
     if n < 0 {
         return fail(WSAEINVAL);
     }
@@ -836,17 +961,15 @@ pub(super) fn recv_from(
         buf: p,
         len: n as u32,
     };
-    submit_receive(s, &buf, 1, &mut (f as u32), from, l, null_mut(), None)
+    submit_receive(s, io, &buf, 1, &mut (f as u32), from, l, null_mut(), None)
         .map_or_else(fail, |n| n as i32)
 }
 pub(super) fn receive(s: SOCKET, p: *mut u8, n: i32, f: i32) -> i32 {
-    if let Err(e) = gate(s) {
-        return fail(e);
+    match SocketIo::get(s) {
+        Ok(io) if io.is_datagram(s) => recv_datagram(s, io, p, n, f, null_mut(), null_mut()),
+        Ok(_) => unsafe { recv(s, p, n, f) },
+        Err(e) => fail(e),
     }
-    if kind(s) != SOCK_DGRAM {
-        return unsafe { recv(s, p, n, f) };
-    }
-    recv_from(s, p, n, f, null_mut(), null_mut())
 }
 pub(super) fn wsa_recv_from(
     s: SOCKET,
@@ -859,13 +982,13 @@ pub(super) fn wsa_recv_from(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> i32 {
-    if let Err(e) = gate(s) {
-        return fail(e);
+    match SocketIo::get(s) {
+        Ok(io) if io.is_datagram(s) => {
+            answer(submit_receive(s, io, p, n, f, from, l, ov, cb), read)
+        }
+        Ok(_) => unsafe { WSARecvFrom(s, p, n, read, f, from, l, ov, cb) },
+        Err(e) => fail(e),
     }
-    if kind(s) != SOCK_DGRAM {
-        return unsafe { WSARecvFrom(s, p, n, read, f, from, l, ov, cb) };
-    }
-    answer(submit_receive(s, p, n, f, from, l, ov, cb), read)
 }
 pub(super) fn wsa_recv(
     s: SOCKET,
@@ -876,16 +999,14 @@ pub(super) fn wsa_recv(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> i32 {
-    if let Err(e) = gate(s) {
-        return fail(e);
+    match SocketIo::get(s) {
+        Ok(io) if io.is_datagram(s) => answer(
+            submit_receive(s, io, p, n, f, null_mut(), null_mut(), ov, cb),
+            read,
+        ),
+        Ok(_) => unsafe { WSARecv(s, p, n, read, f, ov, cb) },
+        Err(e) => fail(e),
     }
-    if kind(s) != SOCK_DGRAM {
-        return unsafe { WSARecv(s, p, n, read, f, ov, cb) };
-    }
-    answer(
-        submit_receive(s, p, n, f, null_mut(), null_mut(), ov, cb),
-        read,
-    )
 }
 
 #[cfg(test)]
@@ -894,6 +1015,60 @@ mod tests {
     use socket2::{Domain, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn cached_family_still_observes_ipv6_only_changes() {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+        let s = socket.as_raw_socket() as SOCKET;
+        let session = Session::default();
+        socket.set_only_v6(false).unwrap();
+        assert!(matches!(
+            session.socket_family(s),
+            Ok(SocketFamily::DualStack)
+        ));
+        socket.set_only_v6(true).unwrap();
+        assert!(matches!(session.socket_family(s), Ok(SocketFamily::V6Only)));
+    }
+
+    #[test]
+    fn control_probe_preserves_last_error_and_rejects_unexpected_data() {
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        control.set_nonblocking(true).unwrap();
+        unsafe { WSASetLastError(WSAEINVAL) };
+        assert_eq!(check_control(&control), Ok(()));
+        assert_eq!(last(), WSAEINVAL);
+
+        peer.write_all(b"unexpected").unwrap();
+        assert_eq!(
+            native_readable(control.as_raw_socket() as _, 2000),
+            Ok(true)
+        );
+        assert_eq!(check_control(&control), Err(WSAECONNRESET));
+        assert_eq!(check_control(&control), Err(WSAECONNRESET));
+    }
+
+    #[test]
+    fn schedule_rejects_replaced_socket_state() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.as_raw_socket() as SOCKET;
+        let expected = state(s).unwrap();
+        let replacement = new_socket_entry(s).unwrap();
+        SOCKETS.lock().unwrap().insert(s, replacement);
+        let result = schedule::<()>(
+            s,
+            &mut OVERLAPPED::default(),
+            None,
+            Some(&expected),
+            |_| panic!("replacement socket used for the operation"),
+            |_, _, ()| unreachable!(),
+        );
+        SOCKETS.lock().unwrap().remove(&s);
+        assert_eq!(result, Err(WSA_OPERATION_ABORTED));
+    }
 
     #[test]
     fn receive_buffer_cache_bounds_idle_buffers() {
@@ -1093,6 +1268,7 @@ mod tests {
                 s,
                 ov,
                 None,
+                None,
                 |st| {
                     if st.closed {
                         return Err(WSA_OPERATION_ABORTED);
@@ -1187,6 +1363,7 @@ mod tests {
             let result = schedule(
                 s,
                 second_addr as *mut OVERLAPPED,
+                None,
                 None,
                 |st| Ok((st.udp.sends.clone(), ())),
                 move |_socket, op, ()| {

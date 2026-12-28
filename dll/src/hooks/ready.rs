@@ -160,12 +160,10 @@ fn subscribe(s: SOCKET, what: Notification, mask: i32) -> i32 {
     let mut sockets = SOCKETS.lock().unwrap();
     let (entry, created) = match sockets.get(&s) {
         Some(entry) => (entry.clone(), false),
-        None => {
-            if !valid_socket(s) {
-                return fail(WSAENOTSOCK);
-            }
-            (Entry::default(), true)
-        }
+        None => match new_socket_entry(s) {
+            Ok(entry) => (entry, true),
+            Err(err) => return fail(err),
+        },
     };
     let mut st = entry.lock().unwrap();
     if !matches!(st.phase, Phase::Pending) && what.apply(s) != 0 {

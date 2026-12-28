@@ -60,6 +60,7 @@ enum Phase {
 struct State {
     closed: bool,
     nonblocking: bool,
+    kind: i32,
     phase: Phase,
     notification: ready::Notification,
     events: i32,
@@ -113,30 +114,21 @@ pub(super) mod test_gate {
 fn lookup(s: SOCKET) -> Option<Entry> {
     SOCKETS.lock().unwrap().get(&s).cloned()
 }
-fn valid_socket(s: SOCKET) -> bool {
+fn new_socket_entry(s: SOCKET) -> Result<Entry> {
     if s == 0 || s == INVALID_SOCKET {
-        return false;
+        return Err(WSAENOTSOCK);
     }
-    let mut value = 0i32;
-    let mut len = size_of::<i32>() as i32;
-    unsafe {
-        getsockopt(
-            s,
-            SOL_SOCKET,
-            SO_TYPE,
-            (&mut value as *mut i32).cast(),
-            &mut len,
-        ) == 0
-    }
+    let kind = query_socket_kind(s).ok_or(WSAENOTSOCK)?;
+    Ok(Arc::new(Mutex::new(State {
+        kind,
+        ..State::default()
+    })))
 }
 fn entry_locked(sockets: &mut HashMap<SOCKET, Entry>, s: SOCKET) -> Result<Entry> {
     if let Some(entry) = sockets.get(&s) {
         return Ok(entry.clone());
     }
-    if !valid_socket(s) {
-        return Err(WSAENOTSOCK);
-    }
-    let entry = Entry::default();
+    let entry = new_socket_entry(s)?;
     sockets.insert(s, entry.clone());
     Ok(entry)
 }
@@ -185,8 +177,12 @@ fn duplicate(s: SOCKET) -> Result<Socket> {
 }
 
 fn kind(s: SOCKET) -> i32 {
+    query_socket_kind(s).unwrap_or_default()
+}
+
+fn query_socket_kind(s: SOCKET) -> Option<i32> {
     let mut value = 0i32;
-    unsafe {
+    let rc = unsafe {
         getsockopt(
             s,
             SOL_SOCKET,
@@ -195,7 +191,7 @@ fn kind(s: SOCKET) -> i32 {
             &mut 4,
         )
     };
-    value
+    (rc == 0).then_some(value)
 }
 pub(crate) unsafe fn address(ptr: *const SOCKADDR, len: i32) -> Option<SocketAddr> {
     if ptr.is_null() || len < 2 {
@@ -257,6 +253,10 @@ enum SocketFamily {
 
 impl SocketFamily {
     fn of(s: SOCKET) -> Result<Self> {
+        Self::from_address_family(s, Self::address_family(s)?)
+    }
+
+    fn address_family(s: SOCKET) -> Result<i32> {
         let mut info = WSAPROTOCOL_INFOW::default();
         let mut len = size_of::<WSAPROTOCOL_INFOW>() as i32;
         if unsafe {
@@ -271,7 +271,11 @@ impl SocketFamily {
         {
             return Err(last());
         }
-        match info.iAddressFamily {
+        Ok(info.iAddressFamily)
+    }
+
+    fn from_address_family(s: SOCKET, family: i32) -> Result<Self> {
+        match family {
             family if family == i32::from(AF_INET) => Ok(Self::V4),
             family if family == i32::from(AF_INET6) => {
                 let borrowed = unsafe { BorrowedSocket::borrow_raw(s as _) };
