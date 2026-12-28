@@ -94,6 +94,7 @@ pub(super) struct Session {
     pub(super) closed: AtomicBool,
     sends: Arc<Queue>,
     reads: Arc<Queue>,
+    receive: Mutex<DatagramQueue>,
 }
 impl Session {
     pub(super) fn cancel_queued(&self) {
@@ -129,6 +130,158 @@ impl Session {
     fn relay(&self) -> Option<SocketAddr> {
         self.relay.get()?.as_ref().ok().map(|(_, addr)| *addr)
     }
+
+    pub(super) fn set_receive_peer(&self, peer: Option<SocketAddr>) {
+        *self.receive.lock().unwrap() = DatagramQueue {
+            peer,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn has_datagrams(&self) -> bool {
+        !self.receive.lock().unwrap().packets.is_empty()
+    }
+}
+
+const MAX_UDP_DATAGRAM: usize = 65535;
+const MAX_QUEUED_PACKETS: usize = 512;
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+pub(super) const UDP_WAIT_SLICE: Duration = Duration::from_millis(20);
+
+struct Datagram {
+    source: SocketAddr,
+    body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DatagramQueue {
+    peer: Option<SocketAddr>,
+    packets: VecDeque<Result<Datagram>>,
+    bytes: usize,
+}
+impl DatagramQueue {
+    fn pop(&mut self) {
+        if let Some(Ok(datagram)) = self.packets.pop_front() {
+            self.bytes -= datagram.body.len();
+        }
+    }
+
+    fn fill(&mut self, s: SOCKET, session: &Session, wanted: usize) -> Result<()> {
+        if self.packets.len() >= wanted || !native_readable(s, 0)? {
+            return Ok(());
+        }
+        let mut packet = vec![0; MAX_UDP_DATAGRAM];
+        for _ in 0..MAX_QUEUED_PACKETS {
+            if self.bytes > MAX_QUEUED_BYTES - MAX_UDP_DATAGRAM {
+                break;
+            }
+            match native_datagram(s, &mut packet, 0).and_then(|(count, source)| {
+                incoming(s, session.relay(), self.peer, source, &packet[..count])
+            }) {
+                Ok(Some((body, source))) => {
+                    self.bytes += body.len();
+                    self.packets.push_back(Ok(Datagram {
+                        source,
+                        body: body.to_vec(),
+                    }));
+                }
+                Ok(None) => {}
+                Err(WSAEWOULDBLOCK) => break,
+                Err(err) => {
+                    self.packets.push_back(Err(err));
+                    break;
+                }
+            }
+            if self.packets.len() >= wanted || !native_readable(s, 0)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn incoming<'a>(
+    s: SOCKET,
+    relay: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    source: SocketAddr,
+    packet: &'a [u8],
+) -> Result<Option<(&'a [u8], SocketAddr)>> {
+    let datagram =
+        if relay.is_some_and(|relay| canonical_address(relay) == canonical_address(source)) {
+            let (body, Address::Ip(sender)) = decode_udp(packet).map_err(|_| WSAEINVAL)? else {
+                return Err(WSAEAFNOSUPPORT);
+            };
+            (body, SocketFamily::of(s)?.transport_address(sender)?)
+        } else if peer.is_none() && (relay.is_none() || direct(source)) {
+            (packet, source)
+        } else {
+            return Ok(None);
+        };
+    Ok(peer
+        .is_none_or(|peer| peer == datagram.1)
+        .then_some(datagram))
+}
+
+fn native_readable(s: SOCKET, timeout_ms: i32) -> Result<bool> {
+    let mut fd = WSAPOLLFD {
+        fd: s,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { WSAPoll(&mut fd, 1, timeout_ms) };
+    if rc < 0 {
+        Err(last())
+    } else if fd.revents & POLLNVAL != 0 {
+        Err(WSAENOTSOCK)
+    } else {
+        Ok(fd.revents & (POLLIN | POLLERR | POLLHUP) != 0)
+    }
+}
+
+fn native_datagram(s: SOCKET, packet: &mut [u8], flags: i32) -> Result<(usize, SocketAddr)> {
+    let mut source = SOCKADDR_STORAGE::default();
+    let raw = (&raw mut source).cast::<SOCKADDR>();
+    let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
+    let count = unsafe {
+        recvfrom(
+            s,
+            packet.as_mut_ptr(),
+            packet.len() as i32,
+            flags,
+            raw,
+            &mut len,
+        )
+    };
+    if count < 0 {
+        return Err(last());
+    }
+    let source = unsafe { address(raw, len) }.ok_or(WSAEAFNOSUPPORT)?;
+    Ok((count as usize, source))
+}
+
+pub(super) fn availability(s: SOCKET) -> Option<(Entry, Arc<Session>)> {
+    let entry = lookup(s)?;
+    let (session, connected) = {
+        let st = entry.lock().unwrap();
+        (st.udp.clone(), matches!(st.phase, Phase::Connected(_)))
+    };
+    if session.relay().is_none() && (!connected || kind(s) != SOCK_DGRAM) {
+        return None;
+    }
+    Some((entry, session))
+}
+
+pub(super) fn available_bytes(s: SOCKET, session: &Session) -> Result<u32> {
+    let mut receive = session.receive.lock().unwrap();
+    receive.fill(s, session, MAX_QUEUED_PACKETS)?;
+    Ok(receive.bytes as u32)
+}
+
+pub(super) fn queued_readable(s: SOCKET, session: &Session) -> Result<bool> {
+    let mut receive = session.receive.lock().unwrap();
+    receive.fill(s, session, 1)?;
+    Ok(!receive.packets.is_empty())
 }
 fn session(s: SOCKET) -> Result<(Arc<Session>, bool)> {
     let owner = state(s)?;
@@ -170,7 +323,12 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
             return Err(last());
         }
     }
-    state(s)?.lock().unwrap().phase = Phase::Connected(addr);
+    let entry = state(s)?;
+    let mut st = entry.lock().unwrap();
+    if !matches!(st.phase, Phase::Connected(peer) if peer == addr) {
+        st.udp.set_receive_peer(Some(addr));
+    }
+    st.phase = Phase::Connected(addr);
     Ok(())
 }
 
@@ -190,7 +348,7 @@ fn transmit(
                 .spawn(move || {
                     internal(|| {
                         let _ = copy.open();
-                        ready::writable(s, &copy);
+                        ready::udp_event(s, &copy, FD_WRITE);
                     })
                 })
                 .is_err()
@@ -410,8 +568,9 @@ pub(super) fn wsa_send(
 }
 
 struct Receive {
+    original: SOCKET,
     session: Arc<Session>,
-    peer: Option<SocketAddr>,
+    nonblocking: bool,
     buffers: Vec<(usize, usize)>,
     from: usize,
     len: usize,
@@ -419,118 +578,108 @@ struct Receive {
 }
 impl Receive {
     fn read(&mut self, s: SOCKET, op: Option<&Operation>) -> Result<usize> {
-        let mut packet = vec![0; 65535];
-        loop {
-            let mut source = SOCKADDR_STORAGE::default();
-            let raw = (&mut source as *mut SOCKADDR_STORAGE).cast::<SOCKADDR>();
-            let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
-            let mut flags = self.flags;
-            let count = if let Some(op) = op {
-                if op.cancelled.load(Ordering::Acquire) {
-                    return Err(WSA_OPERATION_ABORTED);
-                }
-                read_pending(s, &mut packet, raw, &mut len, &mut flags, op)?
-            } else {
-                let n = unsafe {
-                    recvfrom(
-                        s,
-                        packet.as_mut_ptr(),
-                        packet.len() as i32,
-                        flags as i32,
-                        raw,
-                        &mut len,
-                    )
-                };
-                if n < 0 {
-                    return Err(last());
-                }
-                flags = 0;
-                n as usize
-            };
-            let source = unsafe { address(raw, len) }.ok_or(WSAEAFNOSUPPORT)?;
-            let wire = &packet[..count];
-            let (body, source) = if self
-                .session
-                .relay()
-                .is_some_and(|relay| canonical_address(relay) == canonical_address(source))
-            {
-                let (data, Address::Ip(peer)) = decode_udp(wire).map_err(|_| WSAEINVAL)? else {
-                    return Err(WSAEAFNOSUPPORT);
-                };
-                (data, SocketFamily::of(s)?.transport_address(peer)?)
-            } else if self.peer.is_none() && (self.session.relay().is_none() || direct(source)) {
-                (wire, source)
-            } else {
-                if self.flags & MSG_PEEK as u32 != 0 {
-                    return Err(WSAEWOULDBLOCK);
-                }
-                continue;
-            };
-            if self.peer.is_some_and(|a| a != source) {
-                if self.flags & MSG_PEEK as u32 != 0 {
-                    return Err(WSAEWOULDBLOCK);
-                }
-                continue;
-            }
-            if self.from != 0 {
-                put_address(source, self.from as _, self.len as _)?
-            }
-            self.flags = flags;
-            let mut copied = 0;
-            for &(out, n) in &self.buffers {
-                let n = n.min(body.len() - copied);
-                unsafe { ptr::copy_nonoverlapping(body.as_ptr().add(copied), out as *mut u8, n) }
-                copied += n;
-            }
-            if copied < body.len() {
-                return Err(WSAEMSGSIZE);
-            }
-            return Ok(copied);
+        let session = self.session.clone();
+        let peek = self.flags & MSG_PEEK as u32 != 0;
+        if self.flags & !(MSG_PEEK as u32) != 0 {
+            return Err(WSAEOPNOTSUPP);
         }
+        let start = Instant::now();
+        let mut timeout = None;
+        let mut bound_checked = false;
+        loop {
+            let mut queue = session.receive.lock().unwrap();
+            if session.closed.load(Ordering::Acquire)
+                || op.is_some_and(|op| op.cancelled.load(Ordering::Acquire))
+            {
+                return Err(WSA_OPERATION_ABORTED);
+            }
+            let cached = !queue.packets.is_empty();
+            if peek && !cached && queue.peer.is_none() && session.relay().is_none() {
+                if native_readable(s, 0)? {
+                    let mut packet = vec![0; MAX_UDP_DATAGRAM];
+                    let (count, source) = native_datagram(s, &mut packet, MSG_PEEK)?;
+                    if let Some((body, source)) =
+                        incoming(s, session.relay(), None, source, &packet[..count])?
+                    {
+                        return self.copy(body, source, 0);
+                    }
+                }
+            } else {
+                queue.fill(s, &session, 1)?;
+            }
+            if let Some(datagram) = queue.packets.front() {
+                let result = match datagram {
+                    Ok(datagram) => self.copy(&datagram.body, datagram.source, 0),
+                    Err(err) => Err(*err),
+                };
+                if !peek {
+                    queue.pop();
+                }
+                let more = (cached || peek)
+                    && (!queue.packets.is_empty() || native_readable(s, 0).unwrap_or(false));
+                drop(queue);
+                if more {
+                    ready::udp_event(self.original, &session, FD_READ);
+                }
+                return result;
+            }
+            drop(queue);
+            if !bound_checked {
+                let socket = unsafe { BorrowedSocket::borrow_raw(s as _) };
+                SockRef::from(&socket).local_addr().map_err(error)?;
+                if op.is_none() && !self.nonblocking {
+                    timeout = receive_timeout(s)?;
+                }
+                bound_checked = true;
+            }
+            if self.nonblocking {
+                return Err(WSAEWOULDBLOCK);
+            }
+            let wait = timeout.map_or(UDP_WAIT_SLICE, |timeout| {
+                timeout.saturating_sub(start.elapsed()).min(UDP_WAIT_SLICE)
+            });
+            if wait.is_zero() {
+                return Err(WSAETIMEDOUT);
+            }
+            #[cfg(test)]
+            test_gate::reach_for(test_gate::UDP_RECEIVE_WAIT, s);
+            native_readable(s, wait.as_millis().max(1) as i32)?;
+        }
+    }
+
+    fn copy(&mut self, body: &[u8], source: SocketAddr, flags: u32) -> Result<usize> {
+        if self.from != 0 {
+            put_address(source, self.from as _, self.len as _)?
+        }
+        self.flags = flags;
+        let mut copied = 0;
+        for &(out, n) in &self.buffers {
+            let n = n.min(body.len() - copied);
+            unsafe { ptr::copy_nonoverlapping(body.as_ptr().add(copied), out as *mut u8, n) }
+            copied += n;
+        }
+        if copied < body.len() {
+            return Err(WSAEMSGSIZE);
+        }
+        Ok(copied)
     }
 }
 
-fn read_pending(
-    s: SOCKET,
-    packet: &mut [u8],
-    from: *mut SOCKADDR,
-    len: &mut i32,
-    flags: &mut u32,
-    op: &Operation,
-) -> Result<usize> {
-    let event = unsafe { WSACreateEvent() };
-    if event == 0 {
+fn receive_timeout(s: SOCKET) -> Result<Option<Duration>> {
+    let mut timeout = 0u32;
+    if unsafe {
+        getsockopt(
+            s,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            (&raw mut timeout).cast(),
+            &mut 4,
+        )
+    } != 0
+    {
         return Err(last());
     }
-    let mut ov = OVERLAPPED {
-        hEvent: (event | 1) as HANDLE,
-        ..Default::default()
-    };
-    let buf = WSABUF {
-        buf: packet.as_mut_ptr(),
-        len: packet.len() as u32,
-    };
-    let mut bytes = 0;
-    let rc = unsafe { WSARecvFrom(s, &buf, 1, &mut bytes, flags, from, len, &mut ov, None) };
-    let result = if rc == 0 {
-        Ok(bytes as usize)
-    } else if last() != WSA_IO_PENDING {
-        Err(last())
-    } else {
-        while unsafe { WaitForSingleObject(event as _, 20) } == WAIT_TIMEOUT {
-            if op.cancelled.load(Ordering::Acquire) {
-                unsafe { CancelIoEx(s as HANDLE, &ov) };
-                break;
-            }
-        }
-        if unsafe { WSAGetOverlappedResult(s, &ov, &mut bytes, 1, flags) } != 0 {
-            Ok(bytes as usize)
-        } else {
-            Err(last())
-        }
-    };
-    unsafe { WSACloseEvent(event) };
-    result
+    Ok((timeout != 0).then(|| Duration::from_millis(u64::from(timeout))))
 }
 
 fn submit_receive(
@@ -547,11 +696,12 @@ fn submit_receive(
         return Err(WSAEFAULT);
     }
     if ov.is_null() {
-        let (session, _) = session(s)?;
-        let peer = gate(s)?;
+        let (session, nonblocking) = session(s)?;
+        gate(s)?;
         let mut request = Receive {
+            original: s,
             session,
-            peer,
+            nonblocking,
             buffers: buffers(p, n)?,
             from: from as usize,
             len: len as usize,
@@ -571,21 +721,21 @@ fn submit_receive(
             if st.closed {
                 return Err(WSA_OPERATION_ABORTED);
             }
-            let peer = match st.phase {
+            match st.phase {
                 Phase::Pending => return Err(WSAEWOULDBLOCK),
                 Phase::Failed(e) => return Err(e),
-                Phase::Connected(a) => Some(a),
-                Phase::Idle => None,
-            };
+                Phase::Connected(_) | Phase::Idle => {}
+            }
             let session = st.udp.clone();
             let queue = session.reads.clone();
             let ranges = buffers(p, n)?;
-            Ok((queue, (session, peer, ranges, unsafe { *flags })))
+            Ok((queue, (session, ranges, unsafe { *flags })))
         },
-        move |socket, op, (session, peer, ranges, flags)| {
+        move |socket, op, (session, ranges, flags)| {
             let mut request = Receive {
+                original: s,
                 session,
-                peer,
+                nonblocking: false,
                 buffers: ranges,
                 from,
                 len,
@@ -678,6 +828,50 @@ mod tests {
     use socket2::{Domain, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn pending_peek_does_not_hide_bytes_from_fionread() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = receiver.local_addr().unwrap();
+        let s = receiver.as_raw_socket() as SOCKET;
+        let session = Arc::new(Session::default());
+        let worker_session = session.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        test_gate::install_for(
+            test_gate::UDP_RECEIVE_WAIT,
+            s,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }),
+        );
+        let worker = thread::spawn(move || {
+            let mut data = [0; 8];
+            let mut request = Receive {
+                original: s,
+                session: worker_session,
+                nonblocking: false,
+                buffers: vec![(data.as_mut_ptr() as usize, data.len())],
+                from: 0,
+                len: 0,
+                flags: MSG_PEEK as u32,
+            };
+            (request.read(s, None), data)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"peek", addr).unwrap();
+        let available = available_bytes(s, &session);
+        release_tx.send(()).unwrap();
+        let (received, data) = worker.join().unwrap();
+        assert_eq!(received, Ok(4));
+        assert_eq!(&data[..4], b"peek");
+        assert_eq!(available, Ok(4));
+    }
 
     #[test]
     fn multicast_bypass_covers_ipv4_and_ipv6_ranges() {

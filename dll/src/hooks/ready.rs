@@ -57,6 +57,18 @@ impl Notification {
 }
 
 pub(super) fn ioctl(s: SOCKET, cmd: i32, arg: *mut u32) -> i32 {
+    if cmd == FIONREAD
+        && !arg.is_null()
+        && let Some((_, session)) = udp::availability(s)
+    {
+        return match udp::available_bytes(s, &session) {
+            Ok(bytes) => {
+                unsafe { arg.write_unaligned(bytes) };
+                0
+            }
+            Err(err) => fail(err),
+        };
+    }
     let mut sockets = SOCKETS.lock().unwrap();
     if cmd == FIONBIO
         && !arg.is_null()
@@ -94,6 +106,32 @@ pub(super) fn wsa_ioctl(
     ov: *mut OVERLAPPED,
     cb: Callback,
 ) -> i32 {
+    if cmd == FIONREAD as u32
+        && let Some((entry, session)) = udp::availability(s)
+    {
+        if out.is_null() || len < size_of::<u32>() as u32 || (ov.is_null() && count.is_null()) {
+            return fail(WSAEFAULT);
+        }
+        let bytes = match udp::available_bytes(s, &session) {
+            Ok(bytes) => bytes,
+            Err(err) => return fail(err),
+        };
+        let op = if ov.is_null() {
+            None
+        } else {
+            match completion::Operation::new(&entry, ov, cb) {
+                Ok(op) => Some(op),
+                Err(err) => return fail(err),
+            }
+        };
+        unsafe { out.cast::<u32>().write_unaligned(bytes) };
+        if let Some(op) = op {
+            op.finish(Ok(size_of::<u32>()), 0);
+            return fail(WSA_IO_PENDING);
+        }
+        unsafe { count.write_unaligned(size_of::<u32>() as u32) };
+        return 0;
+    }
     if cmd == FIONBIO as u32 && size >= 4 && !input.is_null() {
         if ov.is_null() {
             let mut value = unsafe { input.cast::<u32>().read_unaligned() };
@@ -140,6 +178,12 @@ fn subscribe(s: SOCKET, what: Notification, mask: i32) -> i32 {
     st.notification = if mask == 0 { Notification::None } else { what };
     if mask != 0 {
         st.nonblocking = true;
+    }
+    let advertised = (mask & FD_READ as i32 != 0 && st.udp.has_datagrams()).then(|| st.udp.clone());
+    drop(st);
+    drop(sockets);
+    if let Some(session) = advertised {
+        udp_event(s, &session, FD_READ);
     }
     0
 }
@@ -215,6 +259,13 @@ pub(super) fn poll(fds: *mut WSAPOLLFD, n: u32, t: i32) -> i32 {
     if fds.is_null() || n == 0 {
         return unsafe { WSAPoll(fds, n, t) };
     }
+    let array = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
+    if array
+        .iter()
+        .any(|fd| fd.events & POLLRDNORM != 0 && kind(fd.fd) == SOCK_DGRAM)
+    {
+        return poll_datagrams(array, t);
+    }
     let start = Instant::now();
     loop {
         let array = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
@@ -248,6 +299,80 @@ pub(super) fn poll(fds: *mut WSAPOLLFD, n: u32, t: i32) -> i32 {
         }
         if count > 0 || !pause(start, (t >= 0).then(|| Duration::from_millis(t as u64))) {
             return count;
+        }
+    }
+}
+
+fn wait_remaining(start: Instant, limit: Option<Duration>) -> Duration {
+    limit.map_or(Duration::MAX, |limit| limit.saturating_sub(start.elapsed()))
+}
+
+fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
+    let start = Instant::now();
+    let limit = (timeout_ms >= 0).then(|| Duration::from_millis(timeout_ms as u64));
+    let mut native = Vec::with_capacity(fds.len());
+    let mut indices = Vec::with_capacity(fds.len());
+    loop {
+        native.clear();
+        indices.clear();
+        let mut pending = false;
+        for (index, fd) in fds.iter_mut().enumerate() {
+            fd.revents = 0;
+            match readiness(fd.fd, fd.events & POLLOUT != 0) {
+                Phase::Pending => pending = true,
+                Phase::Failed(_) => fd.revents = POLLERR | POLLHUP | POLLWRNORM,
+                _ => {
+                    native.push(*fd);
+                    indices.push(index);
+                    if fd.events & POLLRDNORM != 0
+                        && let Some((_, session)) = udp::availability(fd.fd)
+                        && session.has_datagrams()
+                    {
+                        fd.revents = POLLRDNORM;
+                    }
+                }
+            }
+        }
+        let remaining = wait_remaining(start, limit);
+        let slice = if pending {
+            Duration::from_millis(2)
+        } else {
+            udp::UDP_WAIT_SLICE
+        };
+        if !native.is_empty() {
+            let timeout = if remaining.is_zero() || fds.iter().any(|fd| fd.revents != 0) {
+                0
+            } else {
+                remaining.min(slice).as_millis().max(1) as i32
+            };
+            if unsafe { WSAPoll(native.as_mut_ptr(), native.len() as u32, timeout) } < 0 {
+                return SOCKET_ERROR;
+            }
+            for (&index, fd) in indices.iter().zip(&native) {
+                let mut events = fd.revents;
+                if fd.events & POLLRDNORM != 0
+                    && let Some((_, session)) = udp::availability(fd.fd)
+                {
+                    if events & POLLRDNORM != 0 {
+                        match udp::queued_readable(fd.fd, &session) {
+                            Ok(false) => events &= !POLLRDNORM,
+                            Ok(true) => {}
+                            Err(_) => events = events & !POLLRDNORM | POLLERR,
+                        }
+                    } else if session.has_datagrams() {
+                        events |= POLLRDNORM;
+                    }
+                }
+                fds[index].revents |= events;
+            }
+        }
+        let count = fds.iter().filter(|fd| fd.revents != 0).count() as i32;
+        let remaining = wait_remaining(start, limit);
+        if count != 0 || remaining.is_zero() {
+            return count;
+        }
+        if native.is_empty() {
+            thread::sleep(remaining.min(slice));
         }
     }
 }
@@ -286,10 +411,12 @@ pub(super) fn select_sets(
 ) -> i32 {
     let sets = [r, w, x];
     let input = sets.map(members);
-    if !input
-        .iter()
-        .flatten()
-        .any(|&s| matches!(readiness(s, true), Phase::Pending | Phase::Failed(_)))
+    let datagrams = input[0].iter().any(|&s| kind(s) == SOCK_DGRAM);
+    if !datagrams
+        && !input
+            .iter()
+            .flatten()
+            .any(|&s| matches!(readiness(s, true), Phase::Pending | Phase::Failed(_)))
     {
         return unsafe { select(n, r, w, x, t) };
     }
@@ -310,6 +437,7 @@ pub(super) fn select_sets(
     loop {
         let mut any = false;
         let mut errors = Vec::new();
+        let mut buffered_reads = Vec::new();
         let mut pending = false;
         for (i, &set) in sets.iter().enumerate() {
             let mut active = Vec::new();
@@ -321,7 +449,16 @@ pub(super) fn select_sets(
                             errors.push(s)
                         }
                     }
-                    _ => active.push(s),
+                    _ => {
+                        active.push(s);
+                        if datagrams
+                            && i == 0
+                            && let Some((_, session)) = udp::availability(s)
+                            && session.has_datagrams()
+                        {
+                            buffered_reads.push(s);
+                        }
+                    }
                 }
             }
             any |= !active.is_empty();
@@ -330,44 +467,85 @@ pub(super) fn select_sets(
         let mut count = 0;
         if any {
             let mut left = TIMEVAL::default();
-            let timeout = if pending || !errors.is_empty() {
-                &zero as *const _
-            } else if let Some(duration) = limit {
-                let d = duration.saturating_sub(start.elapsed());
-                left.tv_sec = d.as_secs() as i32;
-                left.tv_usec = d.subsec_micros() as i32;
-                &left
-            } else {
-                ptr::null()
-            };
+            let timeout =
+                if !errors.is_empty() || !buffered_reads.is_empty() || (pending && !datagrams) {
+                    &zero as *const _
+                } else if datagrams {
+                    let slice = if pending {
+                        Duration::from_millis(2)
+                    } else {
+                        udp::UDP_WAIT_SLICE
+                    };
+                    left.tv_usec = wait_remaining(start, limit).min(slice).as_micros() as i32;
+                    &left
+                } else if let Some(duration) = limit {
+                    let d = duration.saturating_sub(start.elapsed());
+                    left.tv_sec = d.as_secs() as i32;
+                    left.tv_usec = d.subsec_micros() as i32;
+                    &left
+                } else {
+                    ptr::null()
+                };
             count = unsafe { select(n, r, w, x, timeout) };
             if count < 0 {
                 return count;
             }
+        }
+        if datagrams {
+            let native_reads = members(r);
+            for &s in &native_reads {
+                if buffered_reads.contains(&s) {
+                    continue;
+                }
+                if let Some((_, session)) = udp::availability(s) {
+                    match udp::queued_readable(s, &session) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => return fail(err),
+                    }
+                }
+                buffered_reads.push(s);
+            }
+            for &s in &input[0] {
+                if !buffered_reads.contains(&s)
+                    && let Some((_, session)) = udp::availability(s)
+                    && session.has_datagrams()
+                {
+                    buffered_reads.push(s);
+                }
+            }
+            count += buffered_reads.len() as i32 - native_reads.len() as i32;
+            fill(r, &buffered_reads);
         }
         if !errors.is_empty() {
             count += errors.len() as i32;
             errors.extend(members(x));
             fill(x, &errors);
         }
-        if count != 0 || (!pending && any) || !pause(start, limit) {
+        if count != 0 || wait_remaining(start, limit).is_zero() {
+            return count;
+        }
+        if datagrams && any {
+            continue;
+        }
+        if (!pending && any) || !pause(start, limit) {
             return count;
         }
     }
 }
-pub(super) fn writable(s: SOCKET, session: &Arc<udp::Session>) {
+pub(super) fn udp_event(s: SOCKET, session: &Arc<udp::Session>, event: u32) {
     if let Some(entry) = lookup(s) {
         let mut st = entry.lock().unwrap();
         if st.closed || !Arc::ptr_eq(&st.udp, session) {
             return;
         }
         match st.notification {
-            Notification::Event(h, mask) if mask & FD_WRITE as i32 != 0 => {
-                st.events |= FD_WRITE as i32;
+            Notification::Event(h, mask) if mask & event as i32 != 0 => {
+                st.events |= event as i32;
                 unsafe { WSASetEvent(h) };
             }
-            Notification::Window(h, msg, mask) if mask & FD_WRITE as i32 != 0 => {
-                unsafe { PostMessageW(h as _, msg, s, FD_WRITE as _) };
+            Notification::Window(h, msg, mask) if mask & event as i32 != 0 => {
+                unsafe { PostMessageW(h as _, msg, s, event as _) };
             }
             _ => {}
         }

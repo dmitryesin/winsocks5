@@ -10,7 +10,7 @@ use std::{
     ptr::{null, null_mut},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -842,6 +842,279 @@ fn udp_peek_and_scatter(l: &TcpListener) {
     server.join().unwrap();
 }
 
+fn udp_available_bytes(sock: &UdpSocket) -> (u32, u32) {
+    let s = sock.as_raw_socket() as SOCKET;
+    let mut legacy = 0;
+    let mut modern = 0u32;
+    let mut written = 0;
+    unsafe {
+        assert_eq!(ioctlsocket(s, FIONREAD as i32, &mut legacy), 0);
+        assert_eq!(
+            WSAIoctl(
+                s,
+                FIONREAD as u32,
+                null(),
+                0,
+                (&raw mut modern).cast(),
+                4,
+                &mut written,
+                null_mut(),
+                None
+            ),
+            0
+        );
+    }
+    assert_eq!(written, 4);
+    (legacy, modern)
+}
+
+fn native_udp_available_bytes() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = receiver.local_addr().unwrap();
+    sender.send_to(b"one", addr).unwrap();
+    sender.send_to(b"seven!!", addr).unwrap();
+    wait_udp_available(&receiver, 10);
+}
+
+fn wait_udp_available(sock: &UdpSocket, expected: u32) {
+    let end = Instant::now() + TIME;
+    loop {
+        let available = udp_available_bytes(sock);
+        if available == (expected, expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "FIONREAD returned {available:?}, expected {expected}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn check_overlapped_fionread(s: SOCKET, expected: u32) {
+    unsafe {
+        let event = WSACreateEvent() as HANDLE;
+        assert!(!event.is_null());
+        let event = OwnedHandle::from_raw_handle(event);
+        let mut ov = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..Default::default()
+        };
+        let mut available = 0u32;
+        assert_eq!(
+            WSAIoctl(
+                s,
+                FIONREAD as u32,
+                null(),
+                0,
+                (&raw mut available).cast(),
+                4,
+                null_mut(),
+                &mut ov,
+                None
+            ),
+            SOCKET_ERROR
+        );
+        assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
+        assert_eq!(
+            WaitForSingleObject(event.as_raw_handle(), 2000),
+            WAIT_OBJECT_0
+        );
+        let mut written = 0;
+        assert_eq!(WSAGetOverlappedResult(s, &ov, &mut written, 0, &mut 0), 1);
+        assert_eq!((written, available), (4, expected));
+    }
+}
+
+fn wait_udp_readable(sock: &UdpSocket, poll: bool, milliseconds: i32) -> i32 {
+    let s = sock.as_raw_socket() as SOCKET;
+    unsafe {
+        if poll {
+            let mut fd = WSAPOLLFD {
+                fd: s,
+                events: POLLIN,
+                revents: 0,
+            };
+            let rc = WSAPoll(&mut fd, 1, milliseconds);
+            if rc == 1 {
+                assert_ne!(fd.revents & POLLIN, 0);
+            }
+            rc
+        } else {
+            let mut fds = FD_SET::default();
+            fds.fd_count = 1;
+            fds.fd_array[0] = s;
+            let timeout = TIMEVAL {
+                tv_sec: milliseconds / 1000,
+                tv_usec: (milliseconds % 1000) * 1000,
+            };
+            let rc = select(0, &mut fds, null_mut(), null_mut(), &timeout);
+            if rc == 1 {
+                assert_eq!(fds.fd_array[0], s);
+            }
+            rc
+        }
+    }
+}
+
+fn udp_readiness_ignores_filtered_packets(l: &TcpListener) {
+    let server = udp_echo_proxy(l);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    sock.connect(TARGET).unwrap();
+    sock.send(b"ping").unwrap();
+    assert_eq!(sock.recv(&mut [0; 8]).unwrap(), 4);
+    let unrelated = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let destination = sock.local_addr().unwrap();
+
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = TcpStream::connect(tcp_listener.local_addr().unwrap()).unwrap();
+    let (mut tcp_peer, _) = tcp_listener.accept().unwrap();
+    tcp_peer.write_all(b"ready").unwrap();
+    let udp_fd = sock.as_raw_socket() as SOCKET;
+    let tcp_fd = tcp.as_raw_socket() as SOCKET;
+    unsafe {
+        unrelated.send_to(b"ignored", destination).unwrap();
+        let mut fds = FD_SET::default();
+        fds.fd_count = 2;
+        fds.fd_array[..2].copy_from_slice(&[udp_fd, tcp_fd]);
+        let timeout = TIMEVAL {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
+        assert_eq!(select(0, &mut fds, null_mut(), null_mut(), &timeout), 1);
+        assert_eq!((fds.fd_count, fds.fd_array[0]), (1, tcp_fd));
+
+        unrelated.send_to(b"ignored", destination).unwrap();
+        let mut fds = [udp_fd, tcp_fd].map(|fd| WSAPOLLFD {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        });
+        assert_eq!(WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 2000), 1);
+        assert_eq!(fds[0].revents, 0);
+        assert_ne!(fds[1].revents & POLLIN, 0);
+    }
+
+    for poll in [false, true] {
+        unrelated.send_to(b"ignored", destination).unwrap();
+        let start = Instant::now();
+        assert_eq!(wait_udp_readable(&sock, poll, 50), 0);
+        assert!(start.elapsed() >= Duration::from_millis(40));
+
+        thread::scope(|scope| {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let socket = &sock;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                result_tx
+                    .send(wait_udp_readable(socket, poll, 2000))
+                    .unwrap();
+            });
+            entered_rx.recv_timeout(TIME).unwrap();
+            unrelated.send_to(b"ignored again", destination).unwrap();
+            assert_eq!(
+                result_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            sock.send(&[]).unwrap();
+            assert_eq!(result_rx.recv_timeout(TIME).unwrap(), 1);
+        });
+        assert_eq!(udp_available_bytes(&sock), (0, 0));
+        assert_eq!(sock.recv(&mut [0; 8]).unwrap(), 0);
+        assert_eq!(wait_udp_readable(&sock, poll, 0), 0);
+    }
+    drop(sock);
+    server.join().unwrap();
+}
+
+fn udp_fionread_and_peek(l: &TcpListener) {
+    let server = udp_echo_proxy(l);
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    sock.connect(TARGET).unwrap();
+    sock.send(b"ping").unwrap();
+    let mut fd = WSAPOLLFD {
+        fd: sock.as_raw_socket() as _,
+        events: POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { WSAPoll(&mut fd, 1, 2000) }, 1);
+    assert_eq!(udp_available_bytes(&sock), (4, 4));
+    check_overlapped_fionread(fd.fd, 4);
+    let mut data = [0; 32];
+    assert_eq!(sock.recv(&mut data).unwrap(), 4);
+
+    let unrelated = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = (Ipv4Addr::LOCALHOST, sock.local_addr().unwrap().port());
+    unrelated.send_to(b"ignored", client).unwrap();
+    sock.send(b"peek").unwrap();
+    assert_eq!(sock.peek(&mut data).unwrap(), 4);
+    assert_eq!(&data[..4], b"peek");
+    assert_eq!(sock.recv(&mut data).unwrap(), 4);
+    assert_eq!(&data[..4], b"peek");
+
+    unrelated.send_to(b"ignored", client).unwrap();
+    sock.send(b"first").unwrap();
+    sock.send(b"second").unwrap();
+    wait_udp_available(&sock, 11);
+    assert_eq!(unsafe { WSAPoll(&mut fd, 1, 0) }, 1);
+    assert_eq!(sock.peek(&mut data).unwrap(), 5);
+    assert_eq!(&data[..5], b"first");
+    assert_eq!(udp_available_bytes(&sock), (11, 11));
+    assert_eq!(sock.recv(&mut data).unwrap(), 5);
+    assert_eq!(&data[..5], b"first");
+    assert_eq!(udp_available_bytes(&sock), (6, 6));
+    assert_eq!(sock.recv(&mut data).unwrap(), 6);
+    assert_eq!(&data[..6], b"second");
+    assert_eq!(udp_available_bytes(&sock), (0, 0));
+    drop(sock);
+    server.join().unwrap();
+
+    let server = udp_echo_proxy(l);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    unrelated
+        .send_to(b"direct", sock.local_addr().unwrap())
+        .unwrap();
+    sock.send_to(b"relay", TARGET).unwrap();
+    wait_udp_available(&sock, 11);
+    let s = sock.as_raw_socket() as SOCKET;
+    let event = unsafe { WSACreateEvent() };
+    assert_ne!(event, 0);
+    assert_eq!(unsafe { WSAEventSelect(s, event, FD_READ as i32) }, 0);
+    assert_eq!(
+        sock.peek_from(&mut data).unwrap(),
+        (6, unrelated.local_addr().unwrap())
+    );
+    assert_eq!(&data[..6], b"direct");
+    unsafe {
+        assert_eq!(WaitForSingleObject(event as _, 2000), WAIT_OBJECT_0);
+        let mut events = WSANETWORKEVENTS::default();
+        assert_eq!(WSAEnumNetworkEvents(s, event, &mut events), 0);
+        assert_ne!(events.lNetworkEvents & FD_READ as i32, 0);
+    }
+    assert_eq!(
+        sock.recv_from(&mut data).unwrap(),
+        (6, unrelated.local_addr().unwrap())
+    );
+    unsafe {
+        assert_eq!(WaitForSingleObject(event as _, 2000), WAIT_OBJECT_0);
+        let mut events = WSANETWORKEVENTS::default();
+        assert_eq!(WSAEnumNetworkEvents(s, event, &mut events), 0);
+        assert_ne!(events.lNetworkEvents & FD_READ as i32, 0);
+        assert_eq!(WSAEventSelect(s, 0, 0), 0);
+        assert_ne!(WSACloseEvent(event), 0);
+    }
+    assert_eq!(udp_available_bytes(&sock), (5, 5));
+    assert_eq!(sock.recv_from(&mut data).unwrap(), (5, TARGET));
+    assert_eq!(&data[..5], b"relay");
+    drop(sock);
+    server.join().unwrap();
+}
+
 fn udp_loopback_direct() {
     let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = receiver.local_addr().unwrap();
@@ -1371,7 +1644,10 @@ fn udp_control_disconnect(l: &TcpListener) {
 #[test]
 fn winsock_end_to_end() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    native_udp_available_bytes();
     install(l.local_addr().unwrap());
+    udp_fionread_and_peek(&l);
+    udp_readiness_ignores_filtered_packets(&l);
     repeated_tcp_connect_preserves_direct_connection();
     eprintln!("blocking TCP");
     let server = proxy(&l, 1, 0);

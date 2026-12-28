@@ -237,6 +237,17 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     expect_multicast(b"group");
 
     udp.send_to(b"ping", target).unwrap();
+    unsafe {
+        let mut fd = WSAPOLLFD {
+            fd: udp.as_raw_socket() as _,
+            events: POLLIN,
+            revents: 0,
+        };
+        assert_eq!(WSAPoll(&mut fd, 1, TIMEOUT.as_millis() as i32), 1);
+        let mut available = 0;
+        assert_eq!(ioctlsocket(fd.fd, FIONREAD, &mut available), 0);
+        assert_eq!(available, 4);
+    }
     let mut data = [0; 4];
     assert_eq!(udp.recv_from(&mut data).unwrap(), (4, target));
     assert_eq!(&data, b"ping");
