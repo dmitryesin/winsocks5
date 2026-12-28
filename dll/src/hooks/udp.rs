@@ -146,7 +146,21 @@ impl Session {
 const MAX_UDP_DATAGRAM: usize = 65535;
 const MAX_QUEUED_PACKETS: usize = 512;
 const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+const MAX_CACHED_RECEIVE_BUFFERS: usize = 8;
 pub(super) const UDP_WAIT_SLICE: Duration = Duration::from_millis(20);
+
+static RECEIVE_BUFFERS: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+
+fn with_receive_buffer<T>(read: impl FnOnce(&mut [u8]) -> T) -> T {
+    let cached = RECEIVE_BUFFERS.lock().unwrap().pop();
+    let mut buffer = cached.unwrap_or_else(|| vec![0; MAX_UDP_DATAGRAM].into_boxed_slice());
+    let result = read(&mut buffer);
+    let mut cache = RECEIVE_BUFFERS.lock().unwrap();
+    if cache.len() < MAX_CACHED_RECEIVE_BUFFERS {
+        cache.push(buffer);
+    }
+    result
+}
 
 struct Datagram {
     source: SocketAddr,
@@ -166,37 +180,51 @@ impl DatagramQueue {
         }
     }
 
-    fn fill(&mut self, s: SOCKET, session: &Session, wanted: usize) -> Result<()> {
-        if self.packets.len() >= wanted || !native_readable(s, 0)? {
-            return Ok(());
+    fn read_available(
+        &mut self,
+        s: SOCKET,
+        session: &Session,
+        wanted: usize,
+        receive: Option<&mut Receive>,
+    ) -> Result<Option<usize>> {
+        if self.packets.len() >= wanted
+            || self.bytes > MAX_QUEUED_BYTES - MAX_UDP_DATAGRAM
+            || !native_readable(s, 0)?
+        {
+            return Ok(None);
         }
-        let mut packet = vec![0; MAX_UDP_DATAGRAM];
-        for _ in 0..MAX_QUEUED_PACKETS {
-            if self.bytes > MAX_QUEUED_BYTES - MAX_UDP_DATAGRAM {
-                break;
-            }
-            match native_datagram(s, &mut packet, 0).and_then(|(count, source)| {
-                incoming(s, session.relay(), self.peer, source, &packet[..count])
-            }) {
-                Ok(Some((body, source))) => {
-                    self.bytes += body.len();
-                    self.packets.push_back(Ok(Datagram {
-                        source,
-                        body: body.to_vec(),
-                    }));
+        with_receive_buffer(|packet| {
+            for _ in 0..MAX_QUEUED_PACKETS {
+                match native_datagram(s, packet, 0).and_then(|(count, source)| {
+                    incoming(s, session.relay(), self.peer, source, &packet[..count])
+                }) {
+                    Ok(Some((body, source))) => {
+                        // A consuming receive with an empty queue can copy the packet in place.
+                        if let Some(receive) = receive {
+                            return receive.copy(body, source, 0).map(Some);
+                        }
+                        self.bytes += body.len();
+                        self.packets.push_back(Ok(Datagram {
+                            source,
+                            body: body.to_vec(),
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(WSAEWOULDBLOCK) => break,
+                    Err(err) => {
+                        self.packets.push_back(Err(err));
+                        break;
+                    }
                 }
-                Ok(None) => {}
-                Err(WSAEWOULDBLOCK) => break,
-                Err(err) => {
-                    self.packets.push_back(Err(err));
+                if self.packets.len() >= wanted
+                    || self.bytes > MAX_QUEUED_BYTES - MAX_UDP_DATAGRAM
+                    || !native_readable(s, 0)?
+                {
                     break;
                 }
             }
-            if self.packets.len() >= wanted || !native_readable(s, 0)? {
-                break;
-            }
-        }
-        Ok(())
+            Ok(None)
+        })
     }
 }
 
@@ -274,13 +302,13 @@ pub(super) fn availability(s: SOCKET) -> Option<(Entry, Arc<Session>)> {
 
 pub(super) fn available_bytes(s: SOCKET, session: &Session) -> Result<u32> {
     let mut receive = session.receive.lock().unwrap();
-    receive.fill(s, session, MAX_QUEUED_PACKETS)?;
+    receive.read_available(s, session, MAX_QUEUED_PACKETS, None)?;
     Ok(receive.bytes as u32)
 }
 
 pub(super) fn queued_readable(s: SOCKET, session: &Session) -> Result<bool> {
     let mut receive = session.receive.lock().unwrap();
-    receive.fill(s, session, 1)?;
+    receive.read_available(s, session, 1, None)?;
     Ok(!receive.packets.is_empty())
 }
 fn session(s: SOCKET) -> Result<(Arc<Session>, bool)> {
@@ -384,17 +412,33 @@ fn transmit(
     }
 }
 
-fn buffers(p: *const WSABUF, n: u32) -> Result<Vec<(usize, usize)>> {
+#[derive(Default)]
+struct BufferRanges {
+    first: Option<(usize, usize)>,
+    rest: Vec<(usize, usize)>,
+}
+impl BufferRanges {
+    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.first.iter().chain(&self.rest)
+    }
+}
+
+fn buffers(p: *const WSABUF, n: u32) -> Result<BufferRanges> {
     if p.is_null() || n == 0 {
         return Err(WSAEFAULT);
     }
-    let mut out = Vec::new();
+    let mut out = BufferRanges::default();
     for b in unsafe { std::slice::from_raw_parts(p, n as usize) } {
         if b.len != 0 {
             if b.buf.is_null() {
                 return Err(WSAEFAULT);
             }
-            out.push((b.buf as usize, b.len as usize))
+            let range = (b.buf as usize, b.len as usize);
+            if out.first.is_none() {
+                out.first = Some(range);
+            } else {
+                out.rest.push(range);
+            }
         }
     }
     Ok(out)
@@ -440,7 +484,7 @@ fn submit_send(
     let family = SocketFamily::of(s)?;
     family.check_destination(peer)?;
     let mut body = Vec::new();
-    for (ptr, len) in buffers(p, n)? {
+    for &(ptr, len) in buffers(p, n)?.iter() {
         if body.len() + len > 65507 {
             return Err(WSAEMSGSIZE);
         }
@@ -571,7 +615,7 @@ struct Receive {
     original: SOCKET,
     session: Arc<Session>,
     nonblocking: bool,
-    buffers: Vec<(usize, usize)>,
+    buffers: BufferRanges,
     from: usize,
     len: usize,
     flags: u32,
@@ -596,16 +640,20 @@ impl Receive {
             let cached = !queue.packets.is_empty();
             if peek && !cached && queue.peer.is_none() && session.relay().is_none() {
                 if native_readable(s, 0)? {
-                    let mut packet = vec![0; MAX_UDP_DATAGRAM];
-                    let (count, source) = native_datagram(s, &mut packet, MSG_PEEK)?;
-                    if let Some((body, source)) =
+                    let result = with_receive_buffer(|packet| {
+                        let (count, source) = native_datagram(s, packet, MSG_PEEK)?;
                         incoming(s, session.relay(), None, source, &packet[..count])?
-                    {
-                        return self.copy(body, source, 0);
+                            .map(|(body, source)| self.copy(body, source, 0))
+                            .transpose()
+                    })?;
+                    if let Some(count) = result {
+                        return Ok(count);
                     }
                 }
-            } else {
-                queue.fill(s, &session, 1)?;
+            } else if let Some(count) =
+                queue.read_available(s, &session, 1, (!peek).then_some(&mut *self))?
+            {
+                return Ok(count);
             }
             if let Some(datagram) = queue.packets.front() {
                 let result = match datagram {
@@ -653,7 +701,7 @@ impl Receive {
         }
         self.flags = flags;
         let mut copied = 0;
-        for &(out, n) in &self.buffers {
+        for &(out, n) in self.buffers.iter() {
             let n = n.min(body.len() - copied);
             unsafe { ptr::copy_nonoverlapping(body.as_ptr().add(copied), out as *mut u8, n) }
             copied += n;
@@ -830,6 +878,23 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn receive_buffer_cache_bounds_idle_buffers() {
+        fn hold_buffers(count: usize) {
+            if count == 0 {
+                return;
+            }
+            with_receive_buffer(|buffer| {
+                buffer[0] = count as u8;
+                hold_buffers(count - 1);
+                assert_eq!(buffer[0], count as u8);
+            });
+        }
+
+        hold_buffers(MAX_CACHED_RECEIVE_BUFFERS + 1);
+        assert!(RECEIVE_BUFFERS.lock().unwrap().len() <= MAX_CACHED_RECEIVE_BUFFERS);
+    }
+
+    #[test]
     fn pending_peek_does_not_hide_bytes_from_fionread() {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
@@ -855,7 +920,10 @@ mod tests {
                 original: s,
                 session: worker_session,
                 nonblocking: false,
-                buffers: vec![(data.as_mut_ptr() as usize, data.len())],
+                buffers: BufferRanges {
+                    first: Some((data.as_mut_ptr() as usize, data.len())),
+                    ..Default::default()
+                },
                 from: 0,
                 len: 0,
                 flags: MSG_PEEK as u32,

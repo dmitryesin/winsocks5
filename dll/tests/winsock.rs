@@ -780,10 +780,12 @@ fn udp_peek_and_scatter(l: &TcpListener) {
     let mut b1 = [0u8; 3];
     let mut b2 = [0u8; 7];
     let bufs = [
+        WSABUF::default(),
         WSABUF {
             buf: b1.as_mut_ptr().cast(),
             len: 3,
         },
+        WSABUF::default(),
         WSABUF {
             buf: b2.as_mut_ptr().cast(),
             len: 7,
@@ -795,7 +797,7 @@ fn udp_peek_and_scatter(l: &TcpListener) {
             WSARecvFrom(
                 sock.as_raw_socket() as _,
                 bufs.as_ptr(),
-                2,
+                bufs.len() as u32,
                 null_mut(),
                 &mut flags,
                 null_mut(),
@@ -1117,6 +1119,7 @@ fn udp_fionread_and_peek(l: &TcpListener) {
 
 fn udp_loopback_direct() {
     let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_read_timeout(Some(TIME)).unwrap();
     let addr = receiver.local_addr().unwrap();
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
     sender.connect(addr).unwrap();
@@ -1124,6 +1127,23 @@ fn udp_loopback_direct() {
     let mut data = [0u8; 4];
     assert_eq!(receiver.recv(&mut data).unwrap(), 4);
     assert_eq!(&data, b"ping");
+
+    let large = vec![0x5a; 60_000];
+    sender.send(&large).unwrap();
+    let mut received = vec![0; large.len()];
+    assert_eq!(receiver.recv(&mut received).unwrap(), large.len());
+    assert_eq!(received, large);
+
+    sender.send(&[]).unwrap();
+    sender.send(b"short").unwrap();
+    let mut short = [0xa5; 8];
+    assert_eq!(receiver.recv(&mut short).unwrap(), 0);
+    assert_eq!(short, [0xa5; 8]);
+    assert_eq!(receiver.peek(&mut short).unwrap(), 5);
+    assert_eq!(&short, b"short\xa5\xa5\xa5");
+    short.fill(0xa5);
+    assert_eq!(receiver.recv(&mut short).unwrap(), 5);
+    assert_eq!(&short, b"short\xa5\xa5\xa5");
 
     let receiver2 = UdpSocket::bind("127.0.0.1:0").unwrap();
     sender
