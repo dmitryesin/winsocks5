@@ -181,7 +181,7 @@ impl Socks5Client {
     }
 }
 
-fn validate_destination(address: &Address) -> io::Result<()> {
+fn validate_destination(address: &Address) -> io::Result<usize> {
     let port = match address {
         Address::Ip(a) => a.port(),
         Address::Domain(_, p) => *p,
@@ -192,17 +192,12 @@ fn validate_destination(address: &Address) -> io::Result<()> {
             "destination port is zero",
         ));
     }
-    let mut sink = Vec::new();
-    encode_address(address, &mut sink)
+    encoded_address_len(address)
 }
 
-fn encode_address(address: &Address, output: &mut Vec<u8>) -> io::Result<()> {
-    let port = match address {
-        Address::Ip(SocketAddr::V4(a)) => {
-            output.push(1);
-            output.extend_from_slice(&a.ip().octets());
-            a.port()
-        }
+fn encoded_address_len(address: &Address) -> io::Result<usize> {
+    match address {
+        Address::Ip(SocketAddr::V4(_)) => Ok(1 + 4 + 2),
         Address::Ip(SocketAddr::V6(a)) => {
             if a.scope_id() != 0 {
                 return Err(io::Error::new(
@@ -210,24 +205,39 @@ fn encode_address(address: &Address, output: &mut Vec<u8>) -> io::Result<()> {
                     "IPv6 scope ID unsupported",
                 ));
             }
-            output.push(4);
-            output.extend_from_slice(&a.ip().octets());
-            a.port()
+            Ok(1 + 16 + 2)
         }
-        Address::Domain(host, port) => {
+        Address::Domain(host, _) => {
             if host.is_empty() || host.len() > 255 || !host.is_ascii() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "domain must be 1..=255 ASCII bytes",
                 ));
             }
+            Ok(2 + host.len() + 2)
+        }
+    }
+}
+
+fn encode_address(address: &Address, output: &mut Vec<u8>) {
+    let port = match address {
+        Address::Ip(SocketAddr::V4(a)) => {
+            output.push(1);
+            output.extend_from_slice(&a.ip().octets());
+            a.port()
+        }
+        Address::Ip(SocketAddr::V6(a)) => {
+            output.push(4);
+            output.extend_from_slice(&a.ip().octets());
+            a.port()
+        }
+        Address::Domain(host, port) => {
             output.extend_from_slice(&[3, host.len() as u8]);
             output.extend_from_slice(host.as_bytes());
             *port
         }
     };
     output.extend_from_slice(&port.to_be_bytes());
-    Ok(())
 }
 
 fn read_address<R: Read>(reader: &mut R) -> io::Result<Address> {
@@ -275,8 +285,9 @@ fn request(
     command: u8,
     destination: &Address,
 ) -> io::Result<Address> {
-    let mut data = vec![SOCKS_VERSION, command, 0];
-    encode_address(destination, &mut data)?;
+    let mut data = Vec::with_capacity(3 + encoded_address_len(destination)?);
+    data.extend_from_slice(&[SOCKS_VERSION, command, 0]);
+    encode_address(destination, &mut data);
     stream.write_all(&data)?;
     let mut header = [0; 3];
     stream.read_exact(&mut header)?;
@@ -308,16 +319,21 @@ pub struct UdpAssociation {
 
 /// Encode a SOCKS5 UDP datagram for a destination.
 pub fn encode_udp(payload: &[u8], destination: &Address) -> io::Result<Vec<u8>> {
-    validate_destination(destination)?;
-    let mut packet = vec![0, 0, 0];
-    encode_address(destination, &mut packet)?;
-    if packet.len() + payload.len() > MAX_UDP_PACKET_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "UDP packet too large",
-        ));
-    }
+    let mut packet = encode_udp_header(destination, payload.len())?;
     packet.extend_from_slice(payload);
+    Ok(packet)
+}
+
+/// Encode a SOCKS5 UDP header and reserve room to append `payload_len` bytes.
+pub fn encode_udp_header(destination: &Address, payload_len: usize) -> io::Result<Vec<u8>> {
+    let header_len = 3 + validate_destination(destination)?;
+    let packet_len = header_len
+        .checked_add(payload_len)
+        .filter(|&len| len <= MAX_UDP_PACKET_SIZE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"))?;
+    let mut packet = Vec::with_capacity(packet_len);
+    packet.extend_from_slice(&[0, 0, 0]);
+    encode_address(destination, &mut packet);
     Ok(packet)
 }
 
@@ -375,6 +391,14 @@ mod tests {
         assert!(decode_udp(&encoded).is_err());
         assert!(encode_udp(&vec![0; 65507 - 22], &v6).is_ok());
         assert!(encode_udp(&vec![0; 65507 - 21], &v6).is_err());
+        assert!(encode_udp_header(&v6, usize::MAX).is_err());
+
+        let destination = Address::Domain("relay.test".into(), 443);
+        let mut header = encode_udp_header(&destination, 4).unwrap();
+        assert_eq!(header, b"\x00\x00\x00\x03\x0arelay.test\x01\xbb");
+        assert!(header.capacity() >= header.len() + 4);
+        header.extend_from_slice(b"data");
+        assert_eq!(decode_udp(&header).unwrap(), (&b"data"[..], destination));
     }
 
     #[cfg(windows)]

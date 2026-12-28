@@ -6,7 +6,7 @@
 use super::*;
 use completion::Operation;
 use std::collections::VecDeque;
-use winsocks5_core::{decode_udp, encode_udp};
+use winsocks5_core::{decode_udp, encode_udp_header};
 
 #[cfg(test)]
 const QUEUE_IDLE: Duration = Duration::from_millis(20);
@@ -483,16 +483,26 @@ fn submit_send(
 ) -> Result<usize> {
     let family = SocketFamily::of(s)?;
     family.check_destination(peer)?;
-    let mut body = Vec::new();
-    for &(ptr, len) in buffers(p, n)?.iter() {
-        if body.len() + len > 65507 {
-            return Err(WSAEMSGSIZE);
-        }
-        body.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) });
+    if p.is_null() || n == 0 {
+        return Err(WSAEFAULT);
     }
-    let packet =
-        encode_udp(&body, &Address::Ip(canonical_address(peer))).map_err(|_| WSAEMSGSIZE)?;
-    let count = body.len();
+    let buffers = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    let mut count = 0usize;
+    for buffer in buffers {
+        if buffer.len != 0 && buffer.buf.is_null() {
+            return Err(WSAEFAULT);
+        }
+        count = count.saturating_add(buffer.len as usize);
+    }
+    let mut packet =
+        encode_udp_header(&Address::Ip(canonical_address(peer)), count).map_err(|_| WSAEMSGSIZE)?;
+    for buffer in buffers {
+        if buffer.len != 0 {
+            packet.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(buffer.buf, buffer.len as usize)
+            });
+        }
+    }
     if ov.is_null() {
         let (session, nonblocking) = session(s)?;
         transmit(s, &session, nonblocking, &packet, family, flags, None)?;

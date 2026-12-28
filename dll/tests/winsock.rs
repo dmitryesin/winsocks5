@@ -413,16 +413,23 @@ fn overlapped_udp(l: &TcpListener) {
             -1
         );
         assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
-        let out = WSABUF {
-            buf: b"ping".as_ptr().cast_mut(),
-            len: 4,
-        };
+        let out = [
+            WSABUF {
+                buf: b"p".as_ptr().cast_mut(),
+                len: 1,
+            },
+            WSABUF::default(),
+            WSABUF {
+                buf: b"ing".as_ptr().cast_mut(),
+                len: 3,
+            },
+        ];
         let target = SockAddr::from(TARGET);
         assert_eq!(
             WSASendTo(
                 s,
-                &out,
-                1,
+                out.as_ptr(),
+                out.len() as u32,
                 null_mut(),
                 0,
                 target.as_ptr().cast(),
@@ -810,6 +817,27 @@ fn udp_peek_and_scatter(l: &TcpListener) {
     );
     assert_eq!(&b1, b"abc");
     assert_eq!(&b2, b"defghij");
+
+    let oversized = vec![0u8; 65_507 - 10 + 1];
+    let out = WSABUF {
+        buf: oversized.as_ptr().cast_mut(),
+        len: oversized.len() as u32,
+    };
+    assert_eq!(
+        unsafe {
+            WSASend(
+                sock.as_raw_socket() as _,
+                &out,
+                1,
+                null_mut(),
+                0,
+                null_mut(),
+                None,
+            )
+        },
+        SOCKET_ERROR
+    );
+    assert_eq!(unsafe { WSAGetLastError() }, WSAEMSGSIZE);
 
     // MSG_PEEK must not consume the datagram.
     sock.send(b"peek").unwrap();
