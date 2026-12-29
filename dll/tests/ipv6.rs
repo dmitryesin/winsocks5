@@ -1,25 +1,18 @@
 mod common;
+mod exports;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     io::{Read, Write},
     net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawSocket, FromRawSocket},
-    },
+    os::windows::io::{AsRawSocket, FromRawSocket},
     ptr, thread,
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     Networking::WinSock::*,
-    System::{
-        IO::OVERLAPPED,
-        LibraryLoader::{GetProcAddress, LoadLibraryW},
-        Threading::WaitForSingleObject,
-    },
+    System::{IO::OVERLAPPED, Threading::WaitForSingleObject},
 };
-use winsocks5::{winsocks5_connect, winsocks5_init};
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_V6: [u8; 22] = [
@@ -115,26 +108,6 @@ fn check_connect_ex(target: SocketAddr) {
     check_tcp(tcp.into());
 }
 
-type Install = extern "system" fn() -> i32;
-type Connect = unsafe extern "system" fn(*const SOCKADDR, i32, *const SOCKADDR, i32, u32) -> usize;
-
-fn dll_functions() -> (Install, Connect) {
-    let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") else {
-        return (winsocks5_init, winsocks5_connect);
-    };
-    let path: Vec<_> = path.encode_wide().chain([0]).collect();
-    unsafe {
-        let dll = LoadLibraryW(path.as_ptr());
-        assert!(!dll.is_null());
-        let install = GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
-        let connect = GetProcAddress(dll, c"winsocks5_connect".as_ptr().cast()).unwrap();
-        (
-            std::mem::transmute::<_, Install>(install),
-            std::mem::transmute::<_, Connect>(connect),
-        )
-    }
-}
-
 #[test]
 fn ipv6_proxy_and_ipv6_only_sockets() {
     let listener = TcpListener::bind("[::1]:0").unwrap();
@@ -143,7 +116,7 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     let target_v4: SocketAddr = "192.0.2.3:443".parse().unwrap();
     // This test binary has one test and installs hooks once per process.
     common::configure(proxy, 3);
-    let (install, connect_via_proxy) = dll_functions();
+    let (install, connect_via_proxy, _) = exports::load();
     assert_eq!(install(), 0);
 
     let incompatible = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();

@@ -2,166 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // This software is provided without warranty. See LICENSE for details.
 
-#![allow(clippy::too_many_arguments)]
 use super::*;
 use completion::Operation;
+use queue::{Queue, Reservation};
 use std::collections::VecDeque;
-use std::sync::Weak;
 use winsocks5_core::{decode_udp, encode_udp_header, udp_packet_len};
 
 mod association;
+mod queue;
 mod resolve;
-
-#[cfg(test)]
-const QUEUE_IDLE: Duration = Duration::from_millis(20);
-#[cfg(not(test))]
-const QUEUE_IDLE: Duration = Duration::from_secs(1);
-
-const MAX_QUEUE_OPERATIONS: usize = 128;
-const MAX_QUEUE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_UDP_OPERATIONS: usize = 1024;
-const MAX_UDP_OPERATION_BYTES: usize = 16 * 1024 * 1024;
-static UDP_USAGE: Mutex<Usage> = Mutex::new(Usage {
-    operations: 0,
-    bytes: 0,
-});
-
-#[derive(Default)]
-struct Usage {
-    operations: usize,
-    bytes: usize,
-}
-
-impl Usage {
-    fn admit(&self, bytes: usize, max_operations: usize, max_bytes: usize) -> bool {
-        self.operations < max_operations && bytes <= max_bytes - self.bytes
-    }
-
-    fn add(&mut self, bytes: usize) {
-        self.operations += 1;
-        self.bytes += bytes;
-    }
-
-    fn remove(&mut self, bytes: usize) {
-        self.operations -= 1;
-        self.bytes -= bytes;
-    }
-}
-
-struct Reservation {
-    queue: Weak<Queue>,
-    bytes: usize,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        let queue = self.queue.upgrade();
-        let mut total = UDP_USAGE.lock().unwrap();
-        if let Some(queue) = queue.as_ref() {
-            queue.usage.lock().unwrap().remove(self.bytes);
-        }
-        total.remove(self.bytes);
-    }
-}
-
-struct Job {
-    cancelled: Arc<AtomicBool>,
-    run: Box<dyn FnOnce() + Send>,
-}
-#[derive(Default)]
-struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
-    usage: Mutex<Usage>,
-    available: Condvar,
-    running: AtomicBool,
-    #[cfg(test)]
-    exit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-impl Queue {
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Reservation> {
-        let mut total = UDP_USAGE.lock().unwrap();
-        let mut local = self.usage.lock().unwrap();
-        if !local.admit(bytes, MAX_QUEUE_OPERATIONS, MAX_QUEUE_BYTES)
-            || !total.admit(bytes, MAX_UDP_OPERATIONS, MAX_UDP_OPERATION_BYTES)
-        {
-            return Err(WSAENOBUFS);
-        }
-        local.add(bytes);
-        total.add(bytes);
-        Ok(Reservation {
-            queue: Arc::downgrade(self),
-            bytes,
-        })
-    }
-
-    fn submit(
-        self: &Arc<Self>,
-        cancelled: Arc<AtomicBool>,
-        run: Box<dyn FnOnce() + Send>,
-    ) -> Result<()> {
-        let mut queue = self.jobs.lock().unwrap();
-        if !self.running.load(Ordering::Acquire) {
-            let owner = self.clone();
-            thread::Builder::new()
-                .spawn(move || internal(|| owner.consume()))
-                .map_err(|_| WSAENOBUFS)?;
-            self.running.store(true, Ordering::Release);
-        }
-        queue.push_back(Job { cancelled, run });
-        self.available.notify_one();
-        Ok(())
-    }
-    fn consume(&self) {
-        loop {
-            let queue = self.jobs.lock().unwrap();
-            let mut queue = self
-                .available
-                .wait_timeout_while(queue, QUEUE_IDLE, |q| q.is_empty())
-                .unwrap()
-                .0;
-            if queue.is_empty() {
-                #[cfg(test)]
-                {
-                    let hook = self.exit_hook.lock().unwrap().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                // Keep the queue locked until running is cleared so submit either
-                // queues behind this worker or starts a fresh one.
-                self.running.store(false, Ordering::Release);
-                return;
-            }
-            let job = queue.pop_front().unwrap();
-            drop(queue);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)()));
-        }
-    }
-    fn cancel_queued(&self) {
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut cancelled = Vec::new();
-        let mut i = 0;
-        while i < jobs.len() {
-            if jobs[i].cancelled.load(Ordering::Acquire) {
-                cancelled.push(jobs.remove(i).unwrap());
-            } else {
-                i += 1;
-            }
-        }
-        drop(jobs);
-        for job in cancelled {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)()));
-        }
-    }
-
-    fn has_waiting(&self) -> bool {
-        self.jobs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|job| !job.cancelled.load(Ordering::Acquire))
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -499,6 +348,7 @@ pub(super) fn is_multicast(addr: SocketAddr) -> bool {
 
 pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
     SocketFamily::of(s)?.check_destination(addr)?;
+    udp_packet_len(&Address::Ip(canonical_address(addr)), 0).map_err(|_| WSAEINVAL)?;
     let mut endpoint = SOCKADDR_STORAGE::default();
     let raw = (&mut endpoint as *mut SOCKADDR_STORAGE).cast();
     let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
@@ -557,9 +407,7 @@ fn transmit(
         return Err(WSAEWOULDBLOCK);
     }
     let relay = SockAddr::from(family.transport_address(session.open(op)?)?);
-    if session.closed.load(Ordering::Acquire)
-        || op.is_some_and(|op| op.cancelled.load(Ordering::Acquire))
-    {
+    if association::cancelled(session, op) {
         return Err(WSA_OPERATION_ABORTED);
     }
     let sent = unsafe {
@@ -569,7 +417,7 @@ fn transmit(
             packet.len() as i32,
             flags as i32,
             relay.as_ptr().cast(),
-            relay.len() as i32,
+            relay.len(),
         )
     };
     if sent < 0 {
@@ -613,16 +461,36 @@ fn buffers(p: *const WSABUF, n: u32) -> Result<BufferRanges> {
     Ok(out)
 }
 
-fn schedule<T, D>(
+struct SocketCall {
     s: SOCKET,
     ov: *mut OVERLAPPED,
     cb: Callback,
+}
+
+impl SocketCall {
+    fn synchronous(s: SOCKET) -> Self {
+        Self {
+            s,
+            ov: null_mut(),
+            cb: None,
+        }
+    }
+}
+
+enum Direction {
+    Send,
+    Receive,
+}
+
+fn schedule<D>(
+    call: SocketCall,
     expected: Option<&Entry>,
     bytes: usize,
-    select: impl FnOnce(&State) -> Result<(Arc<Queue>, T)>,
-    prepare: impl FnOnce(T) -> Result<D>,
+    direction: Direction,
+    prepare: impl FnOnce(Arc<Session>) -> Result<D>,
     make_job: impl FnOnce(Socket, Operation, D, Reservation) -> Box<dyn FnOnce() + Send>,
 ) -> Result<()> {
+    let SocketCall { s, ov, cb } = call;
     let mut sockets = SOCKETS.lock().unwrap();
     if let Some(expected) = expected
         && sockets
@@ -632,12 +500,20 @@ fn schedule<T, D>(
         return Err(WSA_OPERATION_ABORTED);
     }
     let entry = entry_locked(&mut sockets, s)?;
-    let (queue, selected) = {
+    let (queue, session) = {
         let st = entry.lock().unwrap();
-        select(&st)?
+        io_peer(&st)?;
+        if st.kind != SOCK_DGRAM {
+            return Err(WSAENOTSOCK);
+        }
+        let queue = match direction {
+            Direction::Send => &st.udp.sends,
+            Direction::Receive => &st.udp.reads,
+        };
+        (queue.clone(), st.udp.clone())
     };
     let reservation = queue.reserve(bytes)?;
-    let data = prepare(selected)?;
+    let data = prepare(session)?;
     let socket = duplicate(s)?;
     let op = Operation::new(&entry, ov, cb)?;
     let cancelled = op.cancelled.clone();
@@ -646,20 +522,18 @@ fn schedule<T, D>(
     test_gate::reach(test_gate::UDP_SUBMIT);
     // Keep the shared socket table locked until the job is visible to
     // cancellation, so close/CancelIoEx cannot observe pending without a job.
-    queue.submit(cancelled, job)?;
-    Ok(())
+    queue.submit(cancelled, job)
 }
 
 fn submit_send(
-    s: SOCKET,
+    call: SocketCall,
     io: SocketIo,
     p: *const WSABUF,
     n: u32,
     flags: u32,
     peer: SocketAddr,
-    ov: *mut OVERLAPPED,
-    cb: Callback,
 ) -> Result<usize> {
+    let s = call.s;
     let family = match &io.datagram {
         Some(datagram) => datagram.session.socket_family(s)?,
         None => SocketFamily::of(s)?,
@@ -677,8 +551,17 @@ fn submit_send(
         count = count.saturating_add(buffer.len as usize);
     }
     let destination = Address::Ip(canonical_address(peer));
+    // The core reports both invalid addresses and oversized packets as InvalidInput.
+    // Retry with an empty body only on error to distinguish them for Winsock.
+    let packet_error = |_| {
+        if udp_packet_len(&destination, 0).is_err() {
+            WSAEINVAL
+        } else {
+            WSAEMSGSIZE
+        }
+    };
     let prepare_packet = || -> Result<Vec<u8>> {
-        let mut packet = encode_udp_header(&destination, count).map_err(|_| WSAEMSGSIZE)?;
+        let mut packet = encode_udp_header(&destination, count).map_err(packet_error)?;
         for buffer in buffers {
             if buffer.len != 0 {
                 packet.extend_from_slice(unsafe {
@@ -688,7 +571,7 @@ fn submit_send(
         }
         Ok(packet)
     };
-    if ov.is_null() {
+    if call.ov.is_null() {
         let packet = prepare_packet()?;
         let datagram = io.into_datagram(s)?;
         transmit(
@@ -703,20 +586,10 @@ fn submit_send(
         return Ok(count);
     }
     schedule(
-        s,
-        ov,
-        cb,
+        call,
         io.datagram.as_ref().map(|datagram| &datagram.entry),
-        udp_packet_len(&destination, count).map_err(|_| WSAEMSGSIZE)?,
-        |st| {
-            io_peer(st)?;
-            if st.kind != SOCK_DGRAM {
-                return Err(WSAENOTSOCK);
-            }
-            let session = st.udp.clone();
-            let queue = session.sends.clone();
-            Ok((queue, session))
-        },
+        udp_packet_len(&destination, count).map_err(packet_error)?,
+        Direction::Send,
         |session| Ok((session, prepare_packet()?)),
         move |socket, op, (session, packet), reservation| {
             Box::new(move || {
@@ -773,7 +646,8 @@ fn send_datagram(s: SOCKET, io: SocketIo, peer: SocketAddr, p: *const u8, n: i32
         buf: p.cast_mut(),
         len: n as u32,
     };
-    submit_send(s, io, &buf, 1, f as u32, peer, null_mut(), None).map_or_else(fail, |n| n as i32)
+    submit_send(SocketCall::synchronous(s), io, &buf, 1, f as u32, peer)
+        .map_or_else(fail, |n| n as i32)
 }
 pub(super) fn send_data(s: SOCKET, p: *const u8, n: i32, f: i32) -> i32 {
     let io = match SocketIo::get(s) {
@@ -797,6 +671,7 @@ fn answer(result: Result<usize>, out: *mut u32) -> i32 {
         }
     }
 }
+#[expect(clippy::too_many_arguments, reason = "matches the Winsock ABI")]
 pub(super) fn wsa_send_to(
     s: SOCKET,
     p: *const WSABUF,
@@ -809,7 +684,10 @@ pub(super) fn wsa_send_to(
     cb: Callback,
 ) -> i32 {
     match translated(s, to, l) {
-        Ok(Some((io, peer))) => answer(submit_send(s, io, p, n, f, peer, ov, cb), sent),
+        Ok(Some((io, peer))) => answer(
+            submit_send(SocketCall { s, ov, cb }, io, p, n, f, peer),
+            sent,
+        ),
         Ok(None) => unsafe { WSASendTo(s, p, n, sent, f, to, l, ov, cb) },
         Err(e) => fail(e),
     }
@@ -824,7 +702,10 @@ pub(super) fn wsa_send(
     cb: Callback,
 ) -> i32 {
     match translated(s, ptr::null(), 0) {
-        Ok(Some((io, peer))) => answer(submit_send(s, io, p, n, f, peer, ov, cb), sent),
+        Ok(Some((io, peer))) => answer(
+            submit_send(SocketCall { s, ov, cb }, io, p, n, f, peer),
+            sent,
+        ),
         Ok(None) => unsafe { WSASend(s, p, n, sent, f, ov, cb) },
         Err(e) => fail(e),
     }
@@ -950,20 +831,19 @@ fn receive_timeout(s: SOCKET) -> Result<Option<Duration>> {
 }
 
 fn submit_receive(
-    s: SOCKET,
+    call: SocketCall,
     io: SocketIo,
     p: *const WSABUF,
     n: u32,
     flags: *mut u32,
     from: *mut SOCKADDR,
     len: *mut i32,
-    ov: *mut OVERLAPPED,
-    cb: Callback,
 ) -> Result<usize> {
+    let s = call.s;
     if flags.is_null() || (!from.is_null() && len.is_null()) {
         return Err(WSAEFAULT);
     }
-    if ov.is_null() {
+    if call.ov.is_null() {
         let datagram = io.into_datagram(s)?;
         let mut request = Receive {
             original: s,
@@ -984,24 +864,14 @@ fn submit_receive(
     let from = from as usize;
     let len = len as usize;
     schedule(
-        s,
-        ov,
-        cb,
+        call,
         io.datagram.as_ref().map(|datagram| &datagram.entry),
         if n == 1 {
             0
         } else {
             (n as usize).saturating_mul(2 * size_of::<(usize, usize)>())
         },
-        |st| {
-            io_peer(st)?;
-            if st.kind != SOCK_DGRAM {
-                return Err(WSAENOTSOCK);
-            }
-            let session = st.udp.clone();
-            let queue = session.reads.clone();
-            Ok((queue, session))
-        },
+        Direction::Receive,
         |session| Ok((session, buffers(p, n)?, unsafe { *flags })),
         move |socket, op, (session, ranges, flags), reservation| {
             let mut request = Receive {
@@ -1056,8 +926,16 @@ fn recv_datagram(
         buf: p,
         len: n as u32,
     };
-    submit_receive(s, io, &buf, 1, &mut (f as u32), from, l, null_mut(), None)
-        .map_or_else(fail, |n| n as i32)
+    submit_receive(
+        SocketCall::synchronous(s),
+        io,
+        &buf,
+        1,
+        &mut (f as u32),
+        from,
+        l,
+    )
+    .map_or_else(fail, |n| n as i32)
 }
 pub(super) fn receive(s: SOCKET, p: *mut u8, n: i32, f: i32) -> i32 {
     match SocketIo::get(s) {
@@ -1066,6 +944,7 @@ pub(super) fn receive(s: SOCKET, p: *mut u8, n: i32, f: i32) -> i32 {
         Err(e) => fail(e),
     }
 }
+#[expect(clippy::too_many_arguments, reason = "matches the Winsock ABI")]
 pub(super) fn wsa_recv_from(
     s: SOCKET,
     p: *const WSABUF,
@@ -1078,9 +957,10 @@ pub(super) fn wsa_recv_from(
     cb: Callback,
 ) -> i32 {
     match SocketIo::get(s) {
-        Ok(io) if io.is_datagram(s) => {
-            answer(submit_receive(s, io, p, n, f, from, l, ov, cb), read)
-        }
+        Ok(io) if io.is_datagram(s) => answer(
+            submit_receive(SocketCall { s, ov, cb }, io, p, n, f, from, l),
+            read,
+        ),
         Ok(_) => unsafe { WSARecvFrom(s, p, n, read, f, from, l, ov, cb) },
         Err(e) => fail(e),
     }
@@ -1096,7 +976,15 @@ pub(super) fn wsa_recv(
 ) -> i32 {
     match SocketIo::get(s) {
         Ok(io) if io.is_datagram(s) => answer(
-            submit_receive(s, io, p, n, f, null_mut(), null_mut(), ov, cb),
+            submit_receive(
+                SocketCall { s, ov, cb },
+                io,
+                p,
+                n,
+                f,
+                null_mut(),
+                null_mut(),
+            ),
             read,
         ),
         Ok(_) => unsafe { WSARecv(s, p, n, read, f, ov, cb) },
@@ -1153,14 +1041,16 @@ mod tests {
         let expected = state(s).unwrap();
         let replacement = new_socket_entry(s).unwrap();
         SOCKETS.lock().unwrap().insert(s, replacement);
-        let result = schedule::<(), ()>(
-            s,
-            &mut OVERLAPPED::default(),
-            None,
+        let result = schedule(
+            SocketCall {
+                s,
+                ov: &mut OVERLAPPED::default(),
+                cb: None,
+            },
             Some(&expected),
             0,
+            Direction::Send,
             |_| panic!("replacement socket used for the operation"),
-            Ok,
             |_, _, (), _| unreachable!(),
         );
         SOCKETS.lock().unwrap().remove(&s);
@@ -1248,87 +1138,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancelled_queued_job_completes_while_active_job_is_blocked() {
-        let queue = Arc::new(Queue::default());
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        queue
-            .submit(
-                Arc::new(AtomicBool::new(false)),
-                Box::new(move || {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                }),
-            )
-            .unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        queue
-            .submit(
-                cancelled.clone(),
-                Box::new(move || {
-                    done_tx.send(()).unwrap();
-                }),
-            )
-            .unwrap();
-        cancelled.store(true, Ordering::Release);
-        queue.cancel_queued();
-        let completed = done_rx.recv_timeout(Duration::from_secs(2));
-        release_tx.send(()).unwrap();
-        completed.expect("queued cancellation waited for active operation");
-    }
-
-    #[test]
-    fn submit_racing_with_worker_exit_is_not_lost() {
-        let queue = Arc::new(Queue::default());
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *queue.exit_hook.lock().unwrap() = Some(Box::new(move || {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        }));
-        let (first_tx, first_rx) = mpsc::channel();
-        queue
-            .submit(
-                Arc::new(AtomicBool::new(false)),
-                Box::new(move || first_tx.send(()).unwrap()),
-            )
-            .unwrap();
-        first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(
-            queue.jobs.try_lock().is_err(),
-            "worker exited without holding queue lock"
-        );
-
-        let (attempt_tx, attempt_rx) = mpsc::channel();
-        let (submitted_tx, submitted_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let owner = queue.clone();
-        let submitter = thread::spawn(move || {
-            attempt_tx.send(()).unwrap();
-            owner
-                .submit(
-                    Arc::new(AtomicBool::new(false)),
-                    Box::new(move || done_tx.send(()).unwrap()),
-                )
-                .unwrap();
-            submitted_tx.send(()).unwrap();
-        });
-        attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let blocked = matches!(
-            submitted_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        release_tx.send(()).unwrap();
-        submitted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        submitter.join().unwrap();
-        assert!(blocked, "submit bypassed the exiting worker's lock");
-    }
-
     fn termination_observes_registered_job(cancel_only: bool) {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
         let s = socket.into_raw_socket() as SOCKET;
@@ -1362,19 +1171,10 @@ mod tests {
         let submit = thread::spawn(move || {
             let ov = ov_addr as *mut OVERLAPPED;
             schedule(
-                s,
-                ov,
-                None,
+                SocketCall { s, ov, cb: None },
                 None,
                 0,
-                |st| {
-                    if st.closed {
-                        return Err(WSA_OPERATION_ABORTED);
-                    }
-                    let session = st.udp.clone();
-                    let queue = session.sends.clone();
-                    Ok((queue, session))
-                },
+                Direction::Send,
                 Ok,
                 move |_socket, op, _session, reservation| {
                     Box::new(move || {
@@ -1461,13 +1261,15 @@ mod tests {
         let submitter = thread::spawn(move || {
             started_tx.send(()).unwrap();
             let result = schedule(
-                s,
-                second_addr as *mut OVERLAPPED,
-                None,
+                SocketCall {
+                    s,
+                    ov: second_addr as *mut OVERLAPPED,
+                    cb: None,
+                },
                 None,
                 0,
-                |st| Ok((st.udp.sends.clone(), ())),
-                Ok,
+                Direction::Send,
+                |_| Ok(()),
                 move |_socket, op, (), reservation| {
                     Box::new(move || {
                         drop(reservation);
@@ -1504,19 +1306,5 @@ mod tests {
         termination_observes_registered_job(false);
         termination_observes_registered_job(true);
         cancel_lookup_serializes_new_submission();
-    }
-    #[test]
-    fn udp_queue_limits_operation_count_and_bytes_until_release() {
-        let queue = Arc::new(Queue::default());
-        let mut operations: Vec<_> = (0..MAX_QUEUE_OPERATIONS)
-            .map(|_| queue.reserve(0).unwrap())
-            .collect();
-        assert!(matches!(queue.reserve(0), Err(WSAENOBUFS)));
-        drop(operations.pop());
-        let full = queue.reserve(MAX_QUEUE_BYTES).unwrap();
-        drop(operations);
-        assert!(matches!(queue.reserve(1), Err(WSAENOBUFS)));
-        drop(full);
-        assert!(queue.reserve(1).is_ok());
     }
 }

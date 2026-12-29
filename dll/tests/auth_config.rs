@@ -1,42 +1,32 @@
+mod exports;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, UdpSocket},
-    os::windows::ffi::OsStrExt,
     process::Command,
     time::Duration,
 };
-use windows_sys::Win32::{
-    Networking::WinSock::WSAEALREADY,
-    System::LibraryLoader::{GetProcAddress, LoadLibraryW},
-};
+use windows_sys::Win32::Networking::WinSock::{WSAEALREADY, WSAEINVAL};
 
 const TARGET: &str = "192.0.2.3:443";
-
-fn install_env() -> i32 {
-    if let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") {
-        let path: Vec<_> = path.encode_wide().chain([0]).collect();
-        unsafe {
-            let dll = LoadLibraryW(path.as_ptr());
-            assert!(!dll.is_null());
-            let function =
-                GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
-            let function: extern "system" fn() -> i32 = std::mem::transmute(function);
-            function()
-        }
-    } else {
-        winsocks5::winsocks5_init()
-    }
-}
 
 #[test]
 #[ignore = "subprocess helper"]
 fn authenticated_client() {
+    let (install_env, _, _) = exports::load();
     assert_eq!(install_env(), 0);
     assert_eq!(install_env(), 0);
     unsafe { std::env::set_var("SOCKS5_PROXY_TIMEOUT", "6") };
     assert_eq!(install_env(), WSAEALREADY);
     unsafe { std::env::set_var("SOCKS5_PROXY_TIMEOUT", "5") };
+    if std::env::var_os("SOCKS5_PROXY_LOGIN").is_some() {
+        unsafe { std::env::set_var("SOCKS5_PROXY_PASSWORD", "") };
+        assert_eq!(install_env(), WSAEINVAL);
+        unsafe { std::env::set_var("SOCKS5_PROXY_PASSWORD", "changed") };
+        assert_eq!(install_env(), WSAEALREADY);
+        unsafe { std::env::set_var("SOCKS5_PROXY_PASSWORD", "pass") };
+        assert_eq!(install_env(), 0);
+    }
     let target: SocketAddr = TARGET.parse().unwrap();
     let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(4))).unwrap();

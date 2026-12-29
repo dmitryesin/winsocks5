@@ -126,13 +126,15 @@ Set both login and password to enable authentication; each must contain 1–255 
 
 ## Testing
 
-The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, authentication, overlapped operations, cancellation, socket lifecycle, and process exit. To test a release DLL explicitly, run from `dll`:
+The two crates have separate manifests and lockfiles. On Windows, run `.\scripts\check.ps1` from the project root to check formatting, run Clippy with warnings treated as errors for all targets, and run both test suites.
+
+The core and DLL tests use local test servers. The DLL suite covers TCP, UDP, authentication, overlapped operations, cancellation, socket lifecycle, and process exit. To test the three exports in a release DLL explicitly, run the following commands from `dll`.
 
 ```powershell
 cargo build --release --locked
 $env:WINSOCKS5_TEST_DLL = (Resolve-Path .\target\release\winsocks5.dll).Path
 try {
-    cargo test --release --locked --test winsock --test ipv6 -- --nocapture
+    cargo test --release --locked --test winsock --test ipv6 --test auth_config -- --nocapture
 } finally {
     Remove-Item Env:WINSOCKS5_TEST_DLL
 }
@@ -153,18 +155,24 @@ The external-proxy test has passed with one local proxy without authentication. 
 - Unhooked APIs and providers, including `WSASendMsg`, `WSARecvMsg`, RIO, and direct handle operations, may bypass interception. Windows Thread Pool I/O is not supported.
 - SOCKS5 UDP fragmentation, domain-name senders in received UDP datagrams, and automatic reconnection are not supported.
 - For overlapped operations, keep buffers and `OVERLAPPED` structures alive until completion, including after cancellation or socket closure.
+- Intercepted overlapped UDP has a limit of 128 operations and 2 MiB of queued packet data or receive buffer metadata per socket direction. Process-wide limits are 1,024 operations and 16 MiB. The limits include active operations. A submission rejected with `WSAENOBUFS` has no completion notification. Retry after an outstanding operation completes.
 - Compatibility, error handling, process shutdown, and resource use have not been exhaustively tested. IOCP uses `NtSetIoCompletion` and needs further validation across Windows versions.
 
 ## Project Structure
 
 ```text
 winsocks5/
-├── src/lib.rs                  # SOCKS5 client and UDP codec
+├── src/lib.rs                  # SOCKS5 client and public API
+├── src/address.rs              # SOCKS5 address validation and encoding
+├── src/tcp.rs                  # Blocking and resumable SOCKS5 negotiation
+├── src/udp.rs                  # UDP associations and datagram codec
+├── scripts/check.ps1           # Formatting, Clippy, and tests for both crates
 ├── Cargo.toml                  # Core crate
 ├── Cargo.lock
 ├── dll/
 │   ├── src/lib.rs              # DLL exports
-│   ├── src/hooks/              # Winsock hooks, TCP, UDP, and completion handling
+│   ├── src/address.rs          # Winsock address conversion
+│   ├── src/hooks/              # Configuration, installation, socket state, TCP, UDP, and completions
 │   ├── tests/                  # Windows integration and lifecycle tests
 │   ├── winsocks5.h             # C-compatible interface
 │   ├── Cargo.toml              # Windows DLL crate

@@ -2,7 +2,81 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // This software is provided without warranty. See LICENSE for details.
 
-use super::*;
+//! TCP control channel for both CONNECT and UDP ASSOCIATE.
+
+use crate::address::{
+    check_domain, domain_length, encode_address, encoded_address_len, read_address,
+    validate_destination,
+};
+use crate::{Address, Credentials, invalid};
+use std::borrow::Borrow;
+use std::io::{self, Read, Write};
+
+const SOCKS_VERSION: u8 = 5;
+const AUTH_NONE: u8 = 0;
+const AUTH_PASSWORD: u8 = 2;
+const AUTH_VERSION: u8 = 1;
+const COMMAND_CONNECT: u8 = 1;
+const COMMAND_UDP_ASSOCIATE: u8 = 3;
+
+fn greeting(credentials: Option<&Credentials>) -> [u8; 3] {
+    [
+        SOCKS_VERSION,
+        1,
+        if credentials.is_some() {
+            AUTH_PASSWORD
+        } else {
+            AUTH_NONE
+        },
+    ]
+}
+
+fn check_method(reply: &[u8], credentials: Option<&Credentials>) -> io::Result<()> {
+    if reply != [SOCKS_VERSION, greeting(credentials)[2]] {
+        return Err(invalid("SOCKS5 authentication method rejected"));
+    }
+    Ok(())
+}
+
+fn encode_credentials(credentials: &Credentials, output: &mut Vec<u8>) {
+    output.extend_from_slice(&[AUTH_VERSION, credentials.username.len() as u8]);
+    output.extend_from_slice(&credentials.username);
+    output.push(credentials.password.len() as u8);
+    output.extend_from_slice(&credentials.password);
+}
+
+fn check_authentication(reply: &[u8]) -> io::Result<()> {
+    if reply != [AUTH_VERSION, 0] {
+        return Err(invalid("SOCKS5 authentication failed"));
+    }
+    Ok(())
+}
+
+fn encode_request(command: u8, destination: &Address, output: &mut Vec<u8>) {
+    output.extend_from_slice(&[SOCKS_VERSION, command, 0]);
+    encode_address(destination, output);
+}
+
+fn check_reply(header: [u8; 3]) -> io::Result<()> {
+    if header[0] != SOCKS_VERSION || header[2] != 0 {
+        return Err(invalid("invalid SOCKS5 response"));
+    }
+    if header[1] != 0 {
+        let kind = match header[1] {
+            2 => io::ErrorKind::PermissionDenied,
+            3 => io::ErrorKind::NetworkUnreachable,
+            4 => io::ErrorKind::HostUnreachable,
+            5 => io::ErrorKind::ConnectionRefused,
+            6 => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(
+            kind,
+            format!("SOCKS5 request failed: {}", header[1]),
+        ));
+    }
+    Ok(())
+}
 
 /// Readiness needed to resume a SOCKS5 handshake.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,10 +105,10 @@ pub struct ConnectHandshake<'a>(Handshake<'a>);
 /// SOCKS5 UDP ASSOCIATE negotiation that can resume after a partial read or write.
 pub struct UdpAssociateHandshake<'a>(Handshake<'a>);
 
-struct Handshake<'a> {
+pub(super) struct Handshake<'a, A = Address> {
     command: u8,
     phase: Phase,
-    destination: Address,
+    destination: A,
     credentials: Option<&'a Credentials>,
     frame: Vec<u8>,
     offset: usize,
@@ -46,8 +120,7 @@ impl<'a> ConnectHandshake<'a> {
         destination: Address,
         credentials: Option<&'a Credentials>,
     ) -> io::Result<Self> {
-        validate_destination(&destination)?;
-        Handshake::new(COMMAND_CONNECT, destination, credentials).map(Self)
+        Handshake::connect(destination, credentials).map(Self)
     }
 
     /// Advances the handshake until it finishes or the transport returns `WouldBlock`.
@@ -70,19 +143,32 @@ impl<'a> UdpAssociateHandshake<'a> {
         self.0.advance(stream)
     }
 
+    pub(super) fn finish(mut self, stream: &mut (impl Read + Write)) -> io::Result<Address> {
+        self.0.run(stream)?;
+        self.take_relay()
+            .ok_or_else(|| invalid("missing relay address"))
+    }
+
     /// Takes the relay address after a successful handshake.
     pub fn take_relay(&mut self) -> Option<Address> {
         self.0.relay.take()
     }
 }
 
-impl<'a> Handshake<'a> {
-    fn new(
-        command: u8,
-        destination: Address,
+impl<'a, A: Borrow<Address>> Handshake<'a, A> {
+    pub(super) fn connect(
+        destination: A,
         credentials: Option<&'a Credentials>,
     ) -> io::Result<Self> {
-        let length = encoded_address_len(&destination)?;
+        Self::new(COMMAND_CONNECT, destination, credentials)
+    }
+
+    fn new(command: u8, destination: A, credentials: Option<&'a Credentials>) -> io::Result<Self> {
+        let length = if command == COMMAND_CONNECT {
+            validate_destination(destination.borrow())?
+        } else {
+            encoded_address_len(destination.borrow())?
+        };
         let mut frame = Vec::with_capacity(3 + length);
         frame.extend_from_slice(&greeting(credentials));
         Ok(Self {
@@ -109,18 +195,36 @@ impl<'a> Handshake<'a> {
     fn request(&mut self) {
         self.phase = Phase::Request;
         self.frame.clear();
-        encode_request(self.command, &self.destination, &mut self.frame);
+        encode_request(self.command, self.destination.borrow(), &mut self.frame);
+    }
+
+    fn writing(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Greeting | Phase::Credentials | Phase::Request
+        )
     }
 
     fn advance(&mut self, stream: &mut (impl Read + Write)) -> io::Result<ConnectProgress> {
+        match self.run(stream) {
+            Ok(()) => Ok(ConnectProgress::Complete),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(if self.writing() {
+                ConnectProgress::Write
+            } else {
+                ConnectProgress::Read
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    // Only the resumable API translates WouldBlock into a readiness request.
+    // Blocking callers need the original transport error, including the OS code.
+    pub(super) fn run(&mut self, stream: &mut (impl Read + Write)) -> io::Result<()> {
         loop {
             if matches!(self.phase, Phase::Complete) {
-                return Ok(ConnectProgress::Complete);
+                return Ok(());
             }
-            let writing = matches!(
-                self.phase,
-                Phase::Greeting | Phase::Credentials | Phase::Request
-            );
+            let writing = self.writing();
             while self.offset < self.frame.len() {
                 let result = if writing {
                     stream.write(&self.frame[self.offset..])
@@ -132,13 +236,6 @@ impl<'a> Handshake<'a> {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(n) => self.offset += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(if writing {
-                            ConnectProgress::Write
-                        } else {
-                            ConnectProgress::Read
-                        });
-                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -194,6 +291,7 @@ impl<'a> Handshake<'a> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::net::SocketAddr;
 
     struct Fragmented<'a> {
         input: Cursor<&'a [u8]>,
@@ -227,6 +325,37 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn blocking_transport_rejects_wrong_peer_and_preserves_would_block() -> io::Result<()> {
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 1080));
+        let client = crate::Socks5Client::new(proxy, std::time::Duration::from_secs(1), None)?;
+        let target = Address::Domain("example.test".into(), 443);
+        let mut stream = Fragmented {
+            input: Cursor::new(&[]),
+            output: Vec::new(),
+            read_ready: false,
+            write_ready: false,
+        };
+        let other = SocketAddr::from(([127, 0, 0, 1], 1081));
+        assert_eq!(
+            client
+                .negotiate_transport(other, &mut stream, &target)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(stream.output.is_empty());
+        assert_eq!(
+            client
+                .negotiate_transport(proxy, &mut stream, &target)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(stream.output, [5]);
+        Ok(())
     }
 
     #[test]

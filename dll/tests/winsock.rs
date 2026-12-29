@@ -1,12 +1,10 @@
 mod common;
+mod exports;
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle},
     ptr::{null, null_mut},
     sync::mpsc,
     thread,
@@ -15,7 +13,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Networking::WinSock::*,
-    System::{IO::*, LibraryLoader::*, Threading::*},
+    System::{IO::*, Threading::*},
 };
 const TIME: Duration = Duration::from_secs(4);
 const TARGET: SocketAddr = SocketAddr::new(
@@ -23,20 +21,7 @@ const TARGET: SocketAddr = SocketAddr::new(
     443,
 );
 
-fn install(proxy: SocketAddr) {
-    let install = if let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") {
-        let path: Vec<_> = path.encode_wide().chain([0]).collect();
-        unsafe {
-            let dll = LoadLibraryW(path.as_ptr());
-            assert!(!dll.is_null());
-            let func = GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, extern "system" fn() -> i32>(
-                func,
-            )
-        }
-    } else {
-        winsocks5::winsocks5_init
-    };
+fn install(proxy: SocketAddr, install: extern "system" fn() -> i32) {
     let mut invalid_proxy = proxy;
     invalid_proxy.set_port(0);
     common::configure(invalid_proxy, 3);
@@ -878,7 +863,7 @@ fn udp_available_bytes(sock: &UdpSocket) -> (u32, u32) {
     let mut modern = 0u32;
     let mut written = 0;
     unsafe {
-        assert_eq!(ioctlsocket(s, FIONREAD as i32, &mut legacy), 0);
+        assert_eq!(ioctlsocket(s, FIONREAD, &mut legacy), 0);
         assert_eq!(
             WSAIoctl(
                 s,
@@ -972,8 +957,10 @@ fn wait_udp_readable(sock: &UdpSocket, poll: bool, milliseconds: i32) -> i32 {
             }
             rc
         } else {
-            let mut fds = FD_SET::default();
-            fds.fd_count = 1;
+            let mut fds = FD_SET {
+                fd_count: 1,
+                ..Default::default()
+            };
             fds.fd_array[0] = s;
             let timeout = TIMEVAL {
                 tv_sec: milliseconds / 1000,
@@ -985,6 +972,21 @@ fn wait_udp_readable(sock: &UdpSocket, poll: bool, milliseconds: i32) -> i32 {
             }
             rc
         }
+    }
+}
+
+fn udp_send_errors() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut invalid = TARGET;
+    invalid.set_port(0);
+    for (payload, peer, expected) in [
+        (b"ping".as_slice(), invalid, WSAEINVAL),
+        (&[0; 65_507], TARGET, WSAEMSGSIZE),
+    ] {
+        assert_eq!(
+            sock.send_to(payload, peer).unwrap_err().raw_os_error(),
+            Some(expected)
+        );
     }
 }
 
@@ -1006,8 +1008,10 @@ fn udp_readiness_ignores_filtered_packets(l: &TcpListener) {
     let tcp_fd = tcp.as_raw_socket() as SOCKET;
     unsafe {
         unrelated.send_to(b"ignored", destination).unwrap();
-        let mut fds = FD_SET::default();
-        fds.fd_count = 2;
+        let mut fds = FD_SET {
+            fd_count: 2,
+            ..Default::default()
+        };
         fds.fd_array[..2].copy_from_slice(&[udp_fd, tcp_fd]);
         let timeout = TIMEVAL {
             tv_sec: 2,
@@ -1764,7 +1768,23 @@ fn udp_control_disconnect(l: &TcpListener) {
 fn winsock_end_to_end() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     native_udp_available_bytes();
-    install(l.local_addr().unwrap());
+    let (init, _, connect_ipv4) = exports::load();
+    let endpoint = l.local_addr().unwrap();
+    install(endpoint, init);
+
+    let server = proxy(&l, 1, 0);
+    let raw = connect_ipv4(0x7f000001, endpoint.port(), 0xc0000203, 443, 3000);
+    assert_ne!(raw, INVALID_SOCKET);
+    let mut stream = unsafe { TcpStream::from_raw_socket(raw as _) };
+    stream.set_read_timeout(Some(TIME)).unwrap();
+    stream.write_all(b"ping").unwrap();
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(stream);
+    server.join().unwrap();
+
+    udp_send_errors();
     udp_fionread_and_peek(&l);
     udp_readiness_ignores_filtered_packets(&l);
     repeated_tcp_connect_preserves_direct_connection();

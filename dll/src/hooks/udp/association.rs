@@ -119,16 +119,16 @@ struct Attempt {
 
 impl Attempt {
     fn start() -> Result<Self> {
-        let config = config();
-        let deadline = Instant::now() + config.timeout;
+        let client = &config().client;
+        let deadline = Instant::now() + client.timeout();
         let stream = Socket::new(
-            socket2::Domain::for_address(config.proxy),
+            socket2::Domain::for_address(client.proxy()),
             socket2::Type::STREAM,
             None,
         )
         .map_err(error)?;
         stream.set_nonblocking(true).map_err(error)?;
-        let events = match stream.connect(&config.proxy.into()) {
+        let events = match stream.connect(&client.proxy().into()) {
             Ok(()) => None,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Some(POLLOUT),
             Err(err) => return Err(error(err)),
@@ -208,7 +208,7 @@ impl Attempt {
             }
             let mut endpoint = relay;
             if relay.ip().is_unspecified() {
-                endpoint = config().proxy;
+                endpoint = config().client.proxy();
                 endpoint.set_port(relay.port());
             }
             return Ok(endpoint);

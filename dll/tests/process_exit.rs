@@ -56,10 +56,7 @@ fn process_exit_while_negotiating() {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-            ) =>
-        {
-            ()
-        }
+            ) => {}
         other => panic!("connection did not close when child exited: {other:?}"),
     }
     assert!(child.wait().unwrap().success());

@@ -1,9 +1,10 @@
 mod common;
+mod exports;
 
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::windows::{ffi::OsStrExt, io::AsRawSocket},
+    os::windows::io::AsRawSocket,
     ptr::null_mut,
     sync::Barrier,
     thread,
@@ -12,10 +13,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::FILETIME,
     Networking::WinSock::{FD_SET, POLLRDNORM, SOCKET, TIMEVAL, WSAPOLLFD, WSAPoll, select},
-    System::{
-        LibraryLoader::{GetProcAddress, LoadLibraryW},
-        Threading::{GetCurrentThread, GetThreadTimes},
-    },
+    System::Threading::{GetCurrentThread, GetThreadTimes},
 };
 
 const SAMPLE_MS: i32 = 1500;
@@ -151,19 +149,7 @@ fn sockets() -> Vec<UdpSocket> {
 
 fn install(proxy: SocketAddr) {
     common::configure(proxy, 5);
-    let init = if let Some(path) = std::env::var_os("WINSOCKS5_TEST_DLL") {
-        let path: Vec<_> = path.encode_wide().chain([0]).collect();
-        unsafe {
-            let dll = LoadLibraryW(path.as_ptr());
-            assert!(!dll.is_null());
-            let init = GetProcAddress(dll, c"winsocks5_init".as_ptr().cast()).unwrap();
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, extern "system" fn() -> i32>(
-                init,
-            )
-        }
-    } else {
-        winsocks5::winsocks5_init
-    };
+    let (init, _, _) = exports::load();
     assert_eq!(init(), 0);
 }
 

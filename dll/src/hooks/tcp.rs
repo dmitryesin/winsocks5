@@ -92,7 +92,7 @@ pub(super) fn start(
     }
     let family = SocketFamily::of(s)?;
     family.check_destination(addr)?;
-    let proxy = family.transport_address(config().proxy)?;
+    let proxy = family.transport_address(config().client.proxy())?;
     let socket = duplicate(s)?;
     let op = if ov.is_null() {
         None
@@ -115,7 +115,7 @@ pub(super) fn start(
         destination: addr,
         initial,
         operation: op,
-        deadline: Instant::now() + config().timeout,
+        deadline: Instant::now() + config().client.timeout(),
         stage: Stage::Start,
     };
     if !asynchronous {
@@ -511,7 +511,7 @@ mod tests {
                         WSAETIMEDOUT
                     })
                 );
-                assert_eq!((bytes, data), (1, [b'x']));
+                assert_eq!((bytes, data), (1, *b"x"));
                 assert_eq!(before_finish, Err(mpsc::RecvTimeoutError::Timeout));
             });
         }
