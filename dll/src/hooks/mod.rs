@@ -43,6 +43,7 @@ struct Config {
 }
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static INSTALL: OnceLock<i32> = OnceLock::new();
+static HOOK_ACTIVATION: Mutex<()> = Mutex::new(());
 fn config() -> &'static Config {
     CONFIG.get().unwrap()
 }
@@ -87,6 +88,7 @@ pub(super) mod test_gate {
     pub(super) const TCP_RESTORE_MODE: u8 = 8;
     pub(super) const UDP_RECEIVE_WAIT: u8 = 9;
     pub(super) const POLL_REVALIDATE: u8 = 10;
+    pub(super) const HOOK_ACTIVATION_WAIT: u8 = 11;
     pub(super) static CANCEL_SOCKET: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     pub(super) static NOTIFY_ADDRESS: std::sync::atomic::AtomicUsize =
@@ -407,10 +409,26 @@ fn wsa_connect(
 macro_rules! hook {
     ($list:ident, $target:expr, $handler:path, ($($arg:ident: $ty:ty),*) -> $ret:ty) => {{
         type Api = unsafe extern "system" fn($($ty),*) -> $ret;
-        static ORIGINAL: OnceLock<Api> = OnceLock::new();
+        static ORIGINAL: OnceLock<(Api, Api)> = OnceLock::new();
+        static RETAINED: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn detour($($arg: $ty),*) -> $ret {
-            if INSIDE.get() || CONFIG.get().is_none() {
-                return unsafe { ORIGINAL.get().unwrap()($($arg),*) };
+            if CONFIG.get().is_none() {
+                let saved = unsafe { GetLastError() };
+                let &(entry, trampoline) = ORIGINAL.get().unwrap();
+                #[cfg(test)]
+                test_gate::reach_for(test_gate::HOOK_ACTIVATION_WAIT, entry as SOCKET);
+                let activation = HOOK_ACTIVATION.lock().unwrap_or_else(|err| err.into_inner());
+                if CONFIG.get().is_none() {
+                    let original = if RETAINED.load(Ordering::Relaxed) { trampoline } else { entry };
+                    drop(activation);
+                    unsafe { SetLastError(saved) };
+                    return unsafe { original($($arg),*) };
+                }
+                drop(activation);
+                unsafe { SetLastError(saved) };
+            }
+            if INSIDE.get() {
+                return unsafe { (ORIGINAL.get().unwrap().1)($($arg),*) };
             }
             internal(|| $handler($($arg),*))
         }
@@ -418,31 +436,48 @@ macro_rules! hook {
         let target = api as *mut c_void;
         let trampoline = unsafe { MinHook::create_hook(target, detour as *mut c_void) }
             .map_err(|_| WSAEOPNOTSUPP)?;
-        ORIGINAL.set(unsafe { std::mem::transmute::<*mut c_void, Api>(trampoline) }).unwrap();
-        $list.push(target);
+        $list.targets.push((target, &RETAINED));
+        ORIGINAL.set((api, unsafe { std::mem::transmute::<*mut c_void, Api>(trampoline) })).unwrap();
+        RETAINED.store(true, Ordering::Relaxed);
     }};
 }
 
+#[derive(Default)]
 struct HookList {
-    targets: Vec<*mut c_void>,
-    rollback: bool,
+    targets: Vec<(*mut c_void, &'static AtomicBool)>,
 }
 impl HookList {
-    fn push(&mut self, target: *mut c_void) {
-        self.targets.push(target);
+    fn commit(mut self) {
+        self.targets.clear();
     }
 }
 impl Drop for HookList {
     fn drop(&mut self) {
-        if self.rollback {
-            for &target in self.targets.iter().rev() {
-                let _ = unsafe { MinHook::remove_hook(target) };
+        use minhook::MH_STATUS;
+        use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+
+        for &(target, retained) in self.targets.iter().rev() {
+            match unsafe { MinHook::remove_hook(target) } {
+                Ok(()) | Err(MH_STATUS::MH_ERROR_NOT_CREATED) => {
+                    retained.store(false, Ordering::Relaxed);
+                }
+                Err(_) => unsafe {
+                    OutputDebugStringW(windows_sys::w!(
+                        "winsocks5: could not remove a hook during initialization rollback\n"
+                    ));
+                },
             }
         }
     }
 }
 
 fn install(cfg: Config) -> Result<()> {
+    install_with_activation(cfg, || {
+        unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)
+    })
+}
+
+fn install_with_activation(cfg: Config, apply: impl FnOnce() -> Result<()>) -> Result<()> {
     let probe = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(error)?;
     let mut ex: LPFN_CONNECTEX = None;
     let rc = unsafe {
@@ -463,21 +498,11 @@ fn install(cfg: Config) -> Result<()> {
     }
     let ex = ex.ok_or(WSAEOPNOTSUPP)?;
     tcp::CONNECT_EX.set(ex).unwrap();
-    let mut module = null_mut();
-    if unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            winsocks5_init as *const u16,
-            &mut module,
-        )
-    } == 0
-    {
-        return Err(WSAEFAULT);
-    }
-    let mut list = HookList {
-        targets: Vec::new(),
-        rollback: true,
-    };
+    drop(probe);
+    let _activation = HOOK_ACTIVATION
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut list = HookList::default();
     hook!(list, connect, route, (s: SOCKET, p: *const SOCKADDR, n: i32) -> i32);
     hook!(
         list,
@@ -675,12 +700,114 @@ fn install(cfg: Config) -> Result<()> {
         ) -> HANDLE
     );
     hook!(list, CancelIoEx, completion::cancel, (file: HANDLE, ov: *const OVERLAPPED) -> i32);
-    for &p in &list.targets {
+    for &(p, _) in &list.targets {
         unsafe { MinHook::queue_enable_hook(p) }.map_err(|_| WSAEOPNOTSUPP)?
     }
-    list.rollback = false;
-    unsafe { MinHook::apply_queued() }.map_err(|_| WSAEOPNOTSUPP)?;
-    CONFIG.set(cfg).map_err(|_| WSAEALREADY)
+    let mut module = null_mut();
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            winsocks5_init as *const u16,
+            &mut module,
+        )
+    } == 0
+    {
+        return Err(WSAEFAULT);
+    }
+    apply()?;
+    CONFIG.set(cfg).map_err(|_| WSAEALREADY)?;
+    list.commit();
+    Ok(())
+}
+
+#[cfg(test)]
+mod installation_tests {
+    use super::*;
+    use minhook::MH_STATUS;
+    use std::{net::TcpListener, process::Command, sync::mpsc};
+
+    unsafe extern "system" fn unused_shutdown(_: SOCKET, _: i32) -> i32 {
+        SOCKET_ERROR
+    }
+
+    #[test]
+    #[ignore = "isolated process for MinHook activation failure"]
+    fn partial_enable_child() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(1);
+        let cfg = Config {
+            proxy,
+            timeout,
+            client: Socks5Client::new(proxy, timeout, None).unwrap(),
+            credentials: None,
+            proxy_dns: true,
+        };
+        let enabled = connect as *mut c_void;
+        let queued = WSAConnect as *mut c_void;
+        let unrelated = shutdown as *mut c_void;
+        unsafe { MinHook::create_hook(unrelated, unused_shutdown as *mut c_void) }.unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut caller = None;
+        let result = install_with_activation(cfg, || {
+            unsafe { MinHook::enable_hook(enabled) }.unwrap();
+            assert_eq!(
+                unsafe { MinHook::enable_hook(enabled) },
+                Err(MH_STATUS::MH_ERROR_ENABLED)
+            );
+            test_gate::install_for(
+                test_gate::HOOK_ACTIVATION_WAIT,
+                enabled as SOCKET,
+                Box::new(move || entered_tx.send(()).unwrap()),
+            );
+            caller = Some(thread::spawn(move || {
+                let addr = SockAddr::from(proxy);
+                let result = unsafe { connect(INVALID_SOCKET, addr.as_ptr().cast(), addr.len()) };
+                done_tx.send((result, last())).unwrap();
+            }));
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            Err(WSAEOPNOTSUPP)
+        });
+        assert_eq!(result, Err(WSAEOPNOTSUPP));
+        assert!(CONFIG.get().is_none());
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (SOCKET_ERROR, WSAENOTSOCK)
+        );
+        caller.unwrap().join().unwrap();
+        for target in [enabled, queued] {
+            assert_eq!(
+                unsafe { MinHook::remove_hook(target) },
+                Err(MH_STATUS::MH_ERROR_NOT_CREATED),
+                "failed activation kept a hook registered"
+            );
+        }
+        unsafe { MinHook::remove_hook(unrelated) }.expect("rollback touched an unrelated hook");
+    }
+
+    #[test]
+    fn partial_activation_rolls_back() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "hooks::installation_tests::partial_enable_child",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 fn install_config(
     proxy: SocketAddr,
