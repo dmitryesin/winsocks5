@@ -4,7 +4,13 @@
 
 use super::*;
 use completion::Operation;
-use std::io::{Read, Write};
+use std::io::Write;
+use winsocks5_core::{ConnectHandshake, ConnectProgress};
+
+mod dispatcher;
+
+const INITIAL_SEND_BUDGET: usize = 512 * 1024;
+const INITIAL_SEND_TAIL: usize = 4 * 1024;
 
 type ConnectEx = unsafe extern "system" fn(
     SOCKET,
@@ -101,136 +107,187 @@ pub(super) fn start(
         st.nonblocking || op.is_some()
     };
     drop(sockets);
+    let job = Connection {
+        original: s,
+        entry,
+        stream: socket.into(),
+        proxy,
+        destination: addr,
+        initial,
+        operation: op,
+        deadline: Instant::now() + config().timeout,
+        stage: Stage::Start,
+    };
     if !asynchronous {
-        return run(s, &entry, socket, proxy, addr, &initial, None);
+        return job.run_blocking();
     }
-    let pending = if op.is_some() {
+    let pending = if job.operation.is_some() {
         WSA_IO_PENDING
     } else {
         WSAEWOULDBLOCK
     };
-    let owner = entry.clone();
-    if thread::Builder::new()
-        .spawn(move || {
-            internal(|| {
-                let result = run(s, &owner, socket, proxy, addr, &initial, op.as_ref());
-                if let Some(op) = op {
-                    op.finish(result.map(|_| initial.len()), 0)
-                }
-            })
-        })
-        .is_err()
-    {
-        return finish(s, &entry, addr, None, Err(WSAENOBUFS));
-    }
+    dispatcher::submit(job)?;
     Err(pending)
 }
-struct Handshake<'a> {
-    stream: &'a TcpStream,
-    entry: &'a Entry,
-    op: Option<&'a Operation>,
-    deadline: Instant,
+
+pub(super) fn wake_dispatcher() {
+    dispatcher::wake();
 }
-impl Handshake<'_> {
-    fn check(&self) -> io::Result<()> {
+
+enum Stage {
+    Start,
+    Connecting,
+    Negotiating(ConnectHandshake<'static>),
+    Initial(usize),
+}
+
+struct Connection {
+    original: SOCKET,
+    entry: Entry,
+    stream: TcpStream,
+    proxy: SocketAddr,
+    destination: SocketAddr,
+    initial: Vec<u8>,
+    operation: Option<Operation>,
+    deadline: Instant,
+    stage: Stage,
+}
+
+impl Connection {
+    fn check(&self) -> Result<()> {
         if self.entry.lock().unwrap().closed
             || self
-                .op
+                .operation
+                .as_ref()
                 .is_some_and(|op| op.cancelled.load(Ordering::Acquire))
         {
-            return Err(io::Error::from_raw_os_error(WSA_OPERATION_ABORTED));
+            return Err(WSA_OPERATION_ABORTED);
         }
         if Instant::now() >= self.deadline {
-            return Err(io::Error::from_raw_os_error(WSAETIMEDOUT));
+            return Err(WSAETIMEDOUT);
         }
         Ok(())
     }
-    fn wait(&self, events: i16) -> io::Result<()> {
-        let mut fd = WSAPOLLFD {
+
+    fn pollfd(&self, events: i16) -> WSAPOLLFD {
+        WSAPOLLFD {
             fd: self.stream.as_raw_socket() as _,
             events,
             revents: 0,
-        };
-        loop {
-            self.check()?;
-            let ms = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 20);
-            match unsafe { WSAPoll(&mut fd, 1, ms as i32) } {
-                SOCKET_ERROR => return Err(io::Error::from_raw_os_error(last())),
-                0 => continue,
-                _ => return self.check(),
-            }
         }
     }
-    fn connect(&mut self, proxy: SocketAddr) -> io::Result<()> {
-        self.check()?;
-        self.stream.set_nonblocking(true)?;
-        match SockRef::from(self.stream).connect(&proxy.into()) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.wait(POLLOUT)?;
-                if let Some(err) = self.stream.take_error()? {
-                    return Err(err);
+
+    fn advance(&mut self) -> io::Result<Option<i16>> {
+        loop {
+            self.check().map_err(io::Error::from_raw_os_error)?;
+            match &mut self.stage {
+                Stage::Start => {
+                    self.stream.set_nonblocking(true)?;
+                    self.stage = Stage::Connecting;
+                    match SockRef::from(&self.stream).connect(&self.proxy.into()) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(Some(POLLOUT));
+                        }
+                        result => result?,
+                    }
                 }
-                Ok(())
+                Stage::Connecting => {
+                    if let Some(error) = self.stream.take_error()? {
+                        return Err(error);
+                    }
+                    if self.stream.peer_addr()? != self.proxy {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    let target = Address::Ip(canonical_address(self.destination));
+                    self.stage = Stage::Negotiating(config().client.connect_handshake(target)?);
+                }
+                Stage::Negotiating(handshake) => match handshake.advance(&mut &self.stream)? {
+                    ConnectProgress::Read => return Ok(Some(POLLIN)),
+                    ConnectProgress::Write => return Ok(Some(POLLOUT)),
+                    ConnectProgress::Complete => self.stage = Stage::Initial(0),
+                },
+                Stage::Initial(sent) => {
+                    let end = initial_send_end(*sent, self.initial.len());
+                    while *sent < end {
+                        match (&self.stream).write(&self.initial[*sent..end]) {
+                            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                            Ok(n) => *sent += n,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                return Ok(Some(POLLOUT));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok((*sent != self.initial.len()).then_some(POLLOUT));
+                }
             }
-            other => other,
         }
     }
-    fn transfer(&self, events: i16, mut f: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
-        loop {
-            self.check()?;
-            match f() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(events)?,
-                other => return other,
+
+    fn run_blocking(mut self) -> Result<()> {
+        let result = (|| {
+            while let Some(events) = self.advance().map_err(error)? {
+                let mut fd = self.pollfd(events);
+                loop {
+                    self.check()?;
+                    let timeout = poll_timeout(self.deadline, Instant::now());
+                    match unsafe { WSAPoll(&mut fd, 1, timeout) } {
+                        SOCKET_ERROR => return Err(last()),
+                        0 => continue,
+                        _ => break,
+                    }
+                }
             }
+            Ok(())
+        })();
+        self.complete(result)
+    }
+
+    fn complete(self, result: Result<()>) -> Result<()> {
+        let result = finish(
+            self.original,
+            &self.entry,
+            self.destination,
+            Some(&self.stream),
+            self.operation.as_ref(),
+            result,
+        );
+        if let Some(operation) = self.operation {
+            operation.finish(result.map(|()| self.initial.len()), 0);
         }
+        result
     }
-}
-impl Read for Handshake<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.transfer(POLLIN, || (&*self.stream).read(buf))
-    }
-}
-impl Write for Handshake<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.transfer(POLLOUT, || (&*self.stream).write(buf))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+
+    fn reject(self, err: i32) -> Result<()> {
+        finish(
+            self.original,
+            &self.entry,
+            self.destination,
+            None,
+            None,
+            Err(err),
+        )
     }
 }
 
-fn run(
-    s: SOCKET,
-    entry: &Entry,
-    socket: Socket,
-    proxy: SocketAddr,
-    addr: SocketAddr,
-    initial: &[u8],
-    op: Option<&Operation>,
-) -> Result<()> {
-    let timeout = config().timeout;
-    let stream = TcpStream::from(socket);
-    let mut transport = Handshake {
-        stream: &stream,
-        entry,
-        op,
-        deadline: Instant::now() + timeout,
-    };
-    let mut negotiate = || -> io::Result<()> {
-        transport.connect(proxy)?;
-        let client = Socks5Client::new(proxy, timeout, config().credentials.clone())?;
-        client.negotiate_transport(
-            stream.peer_addr()?,
-            &mut transport,
-            &Address::Ip(canonical_address(addr)),
-        )?;
-        transport.write_all(initial)
-    };
-    finish(s, entry, addr, Some(&stream), negotiate().map_err(error))
+fn initial_send_end(sent: usize, len: usize) -> usize {
+    if len - sent <= INITIAL_SEND_BUDGET + INITIAL_SEND_TAIL {
+        len
+    } else {
+        sent + INITIAL_SEND_BUDGET
+    }
+}
+
+fn poll_timeout(deadline: Instant, now: Instant) -> i32 {
+    deadline
+        .saturating_duration_since(now)
+        .as_millis()
+        .clamp(1, 20) as i32
 }
 
 fn finish(
@@ -238,6 +295,7 @@ fn finish(
     entry: &Entry,
     addr: SocketAddr,
     stream: Option<&TcpStream>,
+    operation: Option<&Operation>,
     result: Result<()>,
 ) -> Result<()> {
     let sockets = SOCKETS.lock().unwrap();
@@ -252,6 +310,11 @@ fn finish(
         return Err(result.err().unwrap_or(WSA_OPERATION_ABORTED));
     }
     let mut st = entry.lock().unwrap();
+    let result = if operation.is_some_and(|op| op.cancelled.load(Ordering::Acquire)) {
+        Err(WSA_OPERATION_ABORTED)
+    } else {
+        result
+    };
     let result = if let Some(stream) = stream {
         let restored = stream.set_nonblocking(st.nonblocking).map_err(error);
         let result = result.and(restored);
@@ -278,7 +341,88 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, os::windows::io::IntoRawSocket, sync::mpsc};
+    use std::{io::Read, net::TcpListener, os::windows::io::IntoRawSocket, sync::mpsc};
+
+    #[test]
+    fn initial_send_finishes_small_tails_within_a_bounded_turn() {
+        let sent = INITIAL_SEND_BUDGET;
+        for remaining in [
+            0,
+            4,
+            INITIAL_SEND_BUDGET - 1,
+            INITIAL_SEND_BUDGET,
+            INITIAL_SEND_BUDGET + 1,
+            INITIAL_SEND_BUDGET + INITIAL_SEND_TAIL,
+        ] {
+            assert_eq!(initial_send_end(sent, sent + remaining), sent + remaining);
+        }
+        assert_eq!(
+            initial_send_end(sent, sent + INITIAL_SEND_BUDGET + INITIAL_SEND_TAIL + 1),
+            sent + INITIAL_SEND_BUDGET
+        );
+    }
+
+    #[test]
+    fn overlapped_fionbio_defers_blocking_mode_until_tcp_completion() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(remote).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        client.set_nonblocking(true).unwrap();
+        let stream = client.try_clone().unwrap();
+        let s = client.as_raw_socket() as SOCKET;
+        let entry = state(s).unwrap();
+        {
+            let mut st = entry.lock().unwrap();
+            st.phase = Phase::Pending;
+            st.nonblocking = true;
+        }
+
+        let event = unsafe { WSACreateEvent() };
+        assert_ne!(event, 0);
+        let mut ov = OVERLAPPED {
+            hEvent: event as HANDLE,
+            ..Default::default()
+        };
+        let blocking = 0u32;
+        let mut bytes = u32::MAX;
+        assert_eq!(
+            ready::wsa_ioctl(
+                s,
+                FIONBIO as u32,
+                (&raw const blocking).cast(),
+                size_of::<u32>() as u32,
+                null_mut(),
+                0,
+                &mut bytes,
+                &mut ov,
+                None
+            ),
+            0
+        );
+        assert_eq!(bytes, 0);
+        let mut flags = 0;
+        assert_eq!(
+            unsafe { WSAGetOverlappedResult(s, &ov, &mut bytes, 0, &mut flags) },
+            1
+        );
+        assert_eq!(unsafe { WSACloseEvent(event) }, 1);
+        let mut data = [0];
+        assert_eq!(
+            client.read(&mut data).unwrap_err().raw_os_error(),
+            Some(WSAEWOULDBLOCK)
+        );
+
+        finish(s, &entry, remote, Some(&stream), None, Ok(())).unwrap();
+        assert_eq!(
+            client.read(&mut data).unwrap_err().raw_os_error(),
+            Some(WSAETIMEDOUT)
+        );
+        assert_eq!(close(client.into_raw_socket() as SOCKET), 0);
+    }
 
     #[test]
     fn fionbio_during_tcp_completion_updates_the_native_socket() {
@@ -312,7 +456,8 @@ mod tests {
             );
 
             thread::scope(move |scope| {
-                let worker = scope.spawn(move || finish(s, &entry, remote, Some(&stream), Ok(())));
+                let worker =
+                    scope.spawn(move || finish(s, &entry, remote, Some(&stream), None, Ok(())));
                 reached_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 let (started_tx, started_rx) = mpsc::channel();
                 let (mode_tx, mode_rx) = mpsc::channel();

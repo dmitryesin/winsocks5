@@ -6,6 +6,9 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
+mod tcp;
+pub use tcp::{ConnectHandshake, ConnectProgress};
+
 const SOCKS_VERSION: u8 = 5;
 const AUTH_NONE: u8 = 0;
 const AUTH_PASSWORD: u8 = 2;
@@ -37,6 +40,39 @@ pub struct Socks5Client {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn greeting(credentials: Option<&Credentials>) -> [u8; 3] {
+    [
+        SOCKS_VERSION,
+        1,
+        if credentials.is_some() {
+            AUTH_PASSWORD
+        } else {
+            AUTH_NONE
+        },
+    ]
+}
+
+fn check_method(reply: &[u8], credentials: Option<&Credentials>) -> io::Result<()> {
+    if reply != [SOCKS_VERSION, greeting(credentials)[2]] {
+        return Err(invalid("SOCKS5 authentication method rejected"));
+    }
+    Ok(())
+}
+
+fn encode_credentials(credentials: &Credentials, output: &mut Vec<u8>) {
+    output.extend_from_slice(&[AUTH_VERSION, credentials.username.len() as u8]);
+    output.extend_from_slice(&credentials.username);
+    output.push(credentials.password.len() as u8);
+    output.extend_from_slice(&credentials.password);
+}
+
+fn check_authentication(reply: &[u8]) -> io::Result<()> {
+    if reply != [AUTH_VERSION, 0] {
+        return Err(invalid("SOCKS5 authentication failed"));
+    }
+    Ok(())
 }
 
 impl Socks5Client {
@@ -78,30 +114,23 @@ impl Socks5Client {
     }
 
     fn authenticate(&self, stream: &mut (impl Read + Write)) -> io::Result<()> {
-        let method = if self.credentials.is_some() {
-            AUTH_PASSWORD
-        } else {
-            AUTH_NONE
-        };
-        stream.write_all(&[SOCKS_VERSION, 1, method])?;
+        stream.write_all(&greeting(self.credentials.as_ref()))?;
         let mut reply = [0; 2];
         stream.read_exact(&mut reply)?;
-        if reply != [SOCKS_VERSION, method] {
-            return Err(invalid("SOCKS5 authentication method rejected"));
-        }
+        check_method(&reply, self.credentials.as_ref())?;
         if let Some(c) = &self.credentials {
             let mut auth = Vec::with_capacity(3 + c.username.len() + c.password.len());
-            auth.extend_from_slice(&[AUTH_VERSION, c.username.len() as u8]);
-            auth.extend_from_slice(&c.username);
-            auth.push(c.password.len() as u8);
-            auth.extend_from_slice(&c.password);
+            encode_credentials(c, &mut auth);
             stream.write_all(&auth)?;
             stream.read_exact(&mut reply)?;
-            if reply != [AUTH_VERSION, 0] {
-                return Err(invalid("SOCKS5 authentication failed"));
-            }
+            check_authentication(&reply)?;
         }
         Ok(())
+    }
+
+    /// Prepares a resumable CONNECT handshake for a transport connected to the proxy.
+    pub fn connect_handshake(&self, destination: Address) -> io::Result<ConnectHandshake<'_>> {
+        ConnectHandshake::new(destination, self.credentials.as_ref())
     }
 
     pub fn negotiate_connected(
@@ -240,6 +269,20 @@ fn encode_address(address: &Address, output: &mut Vec<u8>) {
     output.extend_from_slice(&port.to_be_bytes());
 }
 
+fn domain_length(length: u8) -> io::Result<usize> {
+    if length == 0 {
+        return Err(invalid("empty domain"));
+    }
+    Ok(length as usize)
+}
+
+fn check_domain(bytes: &[u8]) -> io::Result<()> {
+    if !bytes.is_ascii() {
+        return Err(invalid("non-ASCII domain"));
+    }
+    Ok(())
+}
+
 fn read_address<R: Read>(reader: &mut R) -> io::Result<Address> {
     let mut kind = [0; 1];
     reader.read_exact(&mut kind)?;
@@ -257,14 +300,9 @@ fn read_address<R: Read>(reader: &mut R) -> io::Result<Address> {
         3 => {
             let mut n = [0];
             reader.read_exact(&mut n)?;
-            if n[0] == 0 {
-                return Err(invalid("empty domain"));
-            }
-            let mut b = vec![0; n[0] as usize];
+            let mut b = vec![0; domain_length(n[0])?];
             reader.read_exact(&mut b)?;
-            if !b.is_ascii() {
-                return Err(invalid("non-ASCII domain"));
-            }
+            check_domain(&b)?;
             let host = String::from_utf8(b).map_err(|_| invalid("invalid domain"))?;
             let mut port = [0; 2];
             reader.read_exact(&mut port)?;
@@ -280,17 +318,26 @@ fn read_address<R: Read>(reader: &mut R) -> io::Result<Address> {
     )))
 }
 
+fn encode_request(command: u8, destination: &Address, output: &mut Vec<u8>) {
+    output.extend_from_slice(&[SOCKS_VERSION, command, 0]);
+    encode_address(destination, output);
+}
+
 fn request(
     stream: &mut (impl Read + Write),
     command: u8,
     destination: &Address,
 ) -> io::Result<Address> {
     let mut data = Vec::with_capacity(3 + encoded_address_len(destination)?);
-    data.extend_from_slice(&[SOCKS_VERSION, command, 0]);
-    encode_address(destination, &mut data);
+    encode_request(command, destination, &mut data);
     stream.write_all(&data)?;
     let mut header = [0; 3];
     stream.read_exact(&mut header)?;
+    check_reply(header)?;
+    read_address(stream)
+}
+
+fn check_reply(header: [u8; 3]) -> io::Result<()> {
     if header[0] != SOCKS_VERSION || header[2] != 0 {
         return Err(invalid("invalid SOCKS5 response"));
     }
@@ -308,7 +355,7 @@ fn request(
             format!("SOCKS5 request failed: {}", header[1]),
         ));
     }
-    read_address(stream)
+    Ok(())
 }
 
 /// A UDP relay socket and the control connection that keeps it alive.

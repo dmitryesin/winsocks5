@@ -94,6 +94,7 @@ fn concurrent_pending_connections_release_resources() {
     common::configure(listener.local_addr().unwrap(), 10);
     assert_eq!(winsocks5::winsocks5_init(), 0);
     let baseline = metrics();
+    let mut warm_handles = None;
     for count in [16usize, 64, 128] {
         for round in 0..rounds {
             let (ready_tx, ready_rx) = mpsc::channel();
@@ -144,7 +145,15 @@ fn concurrent_pending_connections_release_resources() {
                 "connections={count} round={}: handles/working-set-bytes/threads baseline={baseline:?} pending={peak:?} after={after:?}",
                 round + 1
             );
-            assert!(after.2 < peak.2, "negotiation workers did not finish");
+            assert!(
+                peak.2 <= baseline.2 + 3 && after.2 <= baseline.2 + 3,
+                "TCP negotiations created workers per connection"
+            );
+            let warm_handles = *warm_handles.get_or_insert(after.0);
+            assert!(
+                after.0 <= warm_handles + 4,
+                "TCP handles accumulated after closing connections"
+            );
         }
     }
 }

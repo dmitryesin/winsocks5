@@ -94,6 +94,7 @@ pub(super) fn associate(file: HANDLE, port: HANDLE, key: usize, threads: u32) ->
 
 pub(super) fn cancel(file: HANDLE, ov: *const OVERLAPPED) -> i32 {
     let mut found = false;
+    let mut wake_tcp = false;
     let session = {
         let sockets = SOCKETS.lock().unwrap();
         let entry = sockets.get(&(file as usize));
@@ -109,6 +110,7 @@ pub(super) fn cancel(file: HANDLE, ov: *const OVERLAPPED) -> i32 {
                     flag.store(true, Ordering::Release);
                 }
             }
+            wake_tcp = found && st.kind == SOCK_STREAM && matches!(st.phase, Phase::Pending);
             found.then(|| st.udp.clone())
         });
         drop(sockets);
@@ -116,6 +118,9 @@ pub(super) fn cancel(file: HANDLE, ov: *const OVERLAPPED) -> i32 {
     };
     if let Some(session) = session {
         session.cancel_queued();
+    }
+    if wake_tcp {
+        tcp::wake_dispatcher();
     }
     if found && !ov.is_null() {
         return 1;

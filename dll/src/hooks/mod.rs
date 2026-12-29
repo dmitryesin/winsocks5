@@ -321,16 +321,22 @@ fn close(s: SOCKET) -> i32 {
         (rc, saved, old)
     };
     if let Some(old) = old {
-        let st = {
+        let (session, wake_tcp) = {
             let mut st = old.lock().unwrap();
             st.closed = true;
             for op in st.pending.values() {
                 op.store(true, Ordering::Release)
             }
             st.udp.closed.store(true, Ordering::Release);
-            st.udp.clone()
+            (
+                st.udp.clone(),
+                st.kind == SOCK_STREAM && matches!(st.phase, Phase::Pending),
+            )
         };
-        st.cancel_queued();
+        session.cancel_queued();
+        if wake_tcp {
+            tcp::wake_dispatcher();
+        }
     }
     unsafe { WSASetLastError(saved) };
     rc

@@ -3,10 +3,12 @@ use socket2::{Domain, Socket, Type};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, UdpSocket},
+    os::windows::io::AsRawSocket,
     process::{Command, Stdio},
     thread,
     time::Duration,
 };
+use windows_sys::Win32::Networking::WinSock::{POLLOUT, WSAEWOULDBLOCK, WSAPOLLFD, WSAPoll};
 use winsocks5_core::{Address, Socks5Client};
 
 #[test]
@@ -100,13 +102,28 @@ fn tcp_and_udp_through_real_proxy() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    socket.connect(&tcp_target.into()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        socket
+            .connect(&tcp_target.into())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(WSAEWOULDBLOCK)
+    );
+    let mut fd = WSAPOLLFD {
+        fd: socket.as_raw_socket() as _,
+        events: POLLOUT,
+        revents: 0,
+    };
+    assert_eq!(unsafe { WSAPoll(&mut fd, 1, 6000) }, 1);
+    assert!(socket.take_error().unwrap().is_none());
+    socket.set_nonblocking(false).unwrap();
     let mut stream = std::net::TcpStream::from(socket);
     stream.write_all(b"ping").unwrap();
     let mut buf = [0; 4];
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"pong");
-    eprintln!("hooked TCP exchange passed");
+    eprintln!("hooked nonblocking TCP exchange passed");
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))

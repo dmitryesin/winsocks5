@@ -142,6 +142,33 @@ pub(super) fn wsa_ioctl(
             return rc;
         }
         let mut sockets = SOCKETS.lock().unwrap();
+        if let Some(entry) = sockets.get(&s) {
+            let mut st = entry.lock().unwrap();
+            if st.kind == SOCK_STREAM && matches!(st.phase, Phase::Pending) {
+                let nonblocking = unsafe { input.cast::<u32>().read_unaligned() } != 0;
+                if !nonblocking && !matches!(st.notification, Notification::None) {
+                    return fail(WSAEINVAL);
+                }
+                static NONBLOCKING: u32 = 1;
+                let rc = unsafe {
+                    WSAIoctl(
+                        s,
+                        cmd,
+                        (&raw const NONBLOCKING).cast(),
+                        size_of::<u32>() as u32,
+                        out,
+                        len,
+                        count,
+                        ov,
+                        cb,
+                    )
+                };
+                if rc == 0 {
+                    st.nonblocking = nonblocking;
+                }
+                return rc;
+            }
+        }
         let rc = unsafe { WSAIoctl(s, cmd, input, size, out, len, count, ov, cb) };
         if rc == 0 {
             #[cfg(test)]
