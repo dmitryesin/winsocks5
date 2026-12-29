@@ -1423,6 +1423,77 @@ fn reuse_after_pending_close(l: &TcpListener) {
     server.join().unwrap();
 }
 
+fn udp_cancel_opening_sender_keeps_same_association(l: &TcpListener) {
+    let l = l.try_clone().unwrap();
+    let (requested_tx, requested_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut control, _) = l.accept().unwrap();
+        control.set_read_timeout(Some(TIME)).unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        control.write_all(&[5, 0]).unwrap();
+        let mut request = [0; 10];
+        control.read_exact(&mut request).unwrap();
+        assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay.set_read_timeout(Some(TIME)).unwrap();
+        let [hi, lo] = relay.local_addr().unwrap().port().to_be_bytes();
+        requested_tx.send(()).unwrap();
+        reply_rx.recv_timeout(TIME).unwrap();
+        let mut reply = b"\x05\x00\x00\x03\x09127.0.0.1".to_vec();
+        reply.extend_from_slice(&[hi, lo]);
+        control.write_all(&reply[..5]).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        control.write_all(&reply[5..]).unwrap();
+        let mut datagram = [0; 14];
+        assert_eq!(relay.recv_from(&mut datagram).unwrap().0, 14);
+        assert_eq!(&datagram[10..], b"keep");
+    });
+
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect(TARGET).unwrap();
+    let s = socket.as_raw_socket() as SOCKET;
+    let raw = unsafe { CreateIoCompletionPort(s as HANDLE, null_mut(), 77, 1) };
+    assert!(!raw.is_null());
+    let _port = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+    // Keep the storage valid while either request is pending, including on failure.
+    let pending = Box::into_raw(Box::new([OVERLAPPED::default(), OVERLAPPED::default()]));
+    let first = pending.cast::<OVERLAPPED>();
+    let second = unsafe { first.add(1) };
+    let submit = |data: &'static [u8; 4], ov: *mut OVERLAPPED| unsafe {
+        let buf = WSABUF {
+            buf: data.as_ptr().cast_mut(),
+            len: 4,
+        };
+        assert_eq!(WSASend(s, &buf, 1, null_mut(), 0, ov, None), SOCKET_ERROR);
+        assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
+    };
+    submit(b"drop", first);
+    requested_rx.recv_timeout(TIME).unwrap();
+    submit(b"keep", second);
+    assert_eq!(unsafe { CancelIoEx(s as HANDLE, first) }, 1);
+    let mut bytes = 0;
+    let mut key = 0;
+    let mut completed = null_mut();
+    assert_eq!(
+        unsafe { GetQueuedCompletionStatus(raw, &mut bytes, &mut key, &mut completed, 1000) },
+        0
+    );
+    assert_eq!(unsafe { GetLastError() }, ERROR_OPERATION_ABORTED);
+    assert_eq!((completed, bytes, key), (first, 0, 77));
+    reply_tx.send(()).unwrap();
+    assert_eq!(
+        unsafe { GetQueuedCompletionStatus(raw, &mut bytes, &mut key, &mut completed, 3000) },
+        1
+    );
+    assert_eq!((completed, bytes, key), (second, 4, 77));
+    unsafe { drop(Box::from_raw(pending)) };
+    server.join().unwrap();
+}
+
 fn udp_multiple_pending(l: &TcpListener) {
     let server = udp_echo_proxy(l);
     let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -1731,6 +1802,7 @@ fn winsock_end_to_end() {
     eprintln!("UDP cancellation, close, callback");
     cancelled_udp();
     udp_callback(&l);
+    udp_cancel_opening_sender_keeps_same_association(&l);
     eprintln!("UDP multiple pending, cancellation, peek/scatter, loopback direct");
     udp_multiple_pending(&l);
     udp_peek_and_scatter(&l);

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs,
 use std::time::Duration;
 
 mod tcp;
-pub use tcp::{ConnectHandshake, ConnectProgress};
+pub use tcp::{ConnectHandshake, ConnectProgress, UdpAssociateHandshake};
 
 const SOCKS_VERSION: u8 = 5;
 const AUTH_NONE: u8 = 0;
@@ -133,6 +133,11 @@ impl Socks5Client {
         ConnectHandshake::new(destination, self.credentials.as_ref())
     }
 
+    /// Prepares a resumable UDP ASSOCIATE handshake for a transport connected to the proxy.
+    pub fn udp_associate_handshake(&self) -> UdpAssociateHandshake<'_> {
+        UdpAssociateHandshake::new(self.udp_bind_address(), self.credentials.as_ref())
+    }
+
     pub fn negotiate_connected(
         &self,
         stream: &mut TcpStream,
@@ -185,12 +190,11 @@ impl Socks5Client {
 
     pub fn udp_relay(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let mut control = self.open()?;
-        let bind = Address::Ip(if self.proxy.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        });
-        let relay = request(&mut control, COMMAND_UDP_ASSOCIATE, &bind)?;
+        let relay = request(
+            &mut control,
+            COMMAND_UDP_ASSOCIATE,
+            &self.udp_bind_address(),
+        )?;
         let mut relay = match relay {
             Address::Ip(a) => a,
             Address::Domain(host, port) => (host.as_str(), port)
@@ -207,6 +211,14 @@ impl Socks5Client {
             relay.set_port(port);
         }
         Ok((control, relay))
+    }
+
+    fn udp_bind_address(&self) -> Address {
+        Address::Ip(if self.proxy.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        })
     }
 }
 

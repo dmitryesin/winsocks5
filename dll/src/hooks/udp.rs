@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 use std::sync::Weak;
 use winsocks5_core::{decode_udp, encode_udp_header, udp_packet_len};
 
+mod association;
+mod resolve;
+
 #[cfg(test)]
 const QUEUE_IDLE: Duration = Duration::from_millis(20);
 #[cfg(not(test))]
@@ -150,11 +153,20 @@ impl Queue {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.run)()));
         }
     }
+
+    fn has_waiting(&self) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|job| !job.cancelled.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Session {
     relay: OnceLock<Result<(TcpStream, SocketAddr)>>,
+    opening: association::Opening,
     address_family: OnceLock<i32>,
     starting: AtomicBool,
     pub(super) closed: AtomicBool,
@@ -166,24 +178,20 @@ impl Session {
     pub(super) fn cancel_queued(&self) {
         self.reads.cancel_queued();
         self.sends.cancel_queued();
+        self.opening.cancel(self);
     }
     pub(super) fn starting(&self) -> bool {
         self.starting.load(Ordering::Acquire) && self.relay.get().is_none()
     }
-    fn open(&self) -> Result<SocketAddr> {
-        if self.closed.load(Ordering::Acquire) {
+    fn open(&self, op: Option<&Operation>) -> Result<SocketAddr> {
+        if association::cancelled(self, op) {
             return Err(WSA_OPERATION_ABORTED);
         }
-        let (control, relay) = self
-            .relay
-            .get_or_init(|| {
-                let (control, relay) = config().client.udp_relay().map_err(error)?;
-                control.set_nonblocking(true).map_err(error)?;
-                Ok((control, relay))
-            })
-            .as_ref()
-            .map_err(|e| *e)?;
-        if self.closed.load(Ordering::Acquire) {
+        if self.relay.get().is_none() {
+            self.opening.open(self, op)?;
+        }
+        let (control, relay) = self.relay.get().unwrap().as_ref().map_err(|e| *e)?;
+        if association::cancelled(self, op) {
             return Err(WSA_OPERATION_ABORTED);
         }
         check_control(control)?;
@@ -536,7 +544,7 @@ fn transmit(
             if thread::Builder::new()
                 .spawn(move || {
                     internal(|| {
-                        let _ = copy.open();
+                        let _ = copy.open(None);
                         ready::udp_event(s, &copy, FD_WRITE);
                     })
                 })
@@ -548,7 +556,7 @@ fn transmit(
         }
         return Err(WSAEWOULDBLOCK);
     }
-    let relay = SockAddr::from(family.transport_address(session.open()?)?);
+    let relay = SockAddr::from(family.transport_address(session.open(op)?)?);
     if session.closed.load(Ordering::Acquire)
         || op.is_some_and(|op| op.cancelled.load(Ordering::Acquire))
     {

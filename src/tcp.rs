@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// Readiness needed to resume a SOCKS5 CONNECT handshake.
+/// Readiness needed to resume a SOCKS5 handshake.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectProgress {
     Read,
@@ -22,17 +22,23 @@ enum Phase {
     AddressType,
     DomainLength,
     Address,
-    Domain,
     Complete,
 }
 
 /// SOCKS5 CONNECT negotiation that can resume after a partial read or write.
-pub struct ConnectHandshake<'a> {
+pub struct ConnectHandshake<'a>(Handshake<'a>);
+
+/// SOCKS5 UDP ASSOCIATE negotiation that can resume after a partial read or write.
+pub struct UdpAssociateHandshake<'a>(Handshake<'a>);
+
+struct Handshake<'a> {
+    command: u8,
     phase: Phase,
     destination: Address,
     credentials: Option<&'a Credentials>,
     frame: Vec<u8>,
     offset: usize,
+    relay: Option<Address>,
 }
 
 impl<'a> ConnectHandshake<'a> {
@@ -40,15 +46,53 @@ impl<'a> ConnectHandshake<'a> {
         destination: Address,
         credentials: Option<&'a Credentials>,
     ) -> io::Result<Self> {
-        let length = validate_destination(&destination)?;
+        validate_destination(&destination)?;
+        Handshake::new(COMMAND_CONNECT, destination, credentials).map(Self)
+    }
+
+    /// Advances the handshake until it finishes or the transport returns `WouldBlock`.
+    ///
+    /// Retains partial frames and reads exactly through the SOCKS5 reply.
+    /// The caller discards the handshake if an error is returned.
+    pub fn advance(&mut self, stream: &mut (impl Read + Write)) -> io::Result<ConnectProgress> {
+        self.0.advance(stream)
+    }
+}
+
+impl<'a> UdpAssociateHandshake<'a> {
+    pub(super) fn new(bind: Address, credentials: Option<&'a Credentials>) -> Self {
+        // The client's UDP bind address is always a plain IPv4 or IPv6 wildcard.
+        Self(Handshake::new(COMMAND_UDP_ASSOCIATE, bind, credentials).unwrap())
+    }
+
+    /// Advances the handshake until it finishes or the transport returns `WouldBlock`.
+    pub fn advance(&mut self, stream: &mut (impl Read + Write)) -> io::Result<ConnectProgress> {
+        self.0.advance(stream)
+    }
+
+    /// Takes the relay address after a successful handshake.
+    pub fn take_relay(&mut self) -> Option<Address> {
+        self.0.relay.take()
+    }
+}
+
+impl<'a> Handshake<'a> {
+    fn new(
+        command: u8,
+        destination: Address,
+        credentials: Option<&'a Credentials>,
+    ) -> io::Result<Self> {
+        let length = encoded_address_len(&destination)?;
         let mut frame = Vec::with_capacity(3 + length);
         frame.extend_from_slice(&greeting(credentials));
         Ok(Self {
+            command,
             phase: Phase::Greeting,
             destination,
             credentials,
             frame,
             offset: 0,
+            relay: None,
         })
     }
 
@@ -57,17 +101,18 @@ impl<'a> ConnectHandshake<'a> {
         self.frame.resize(length, 0);
     }
 
+    fn read_tail(&mut self, phase: Phase, length: usize) {
+        self.offset = self.frame.len();
+        self.read(phase, self.offset + length);
+    }
+
     fn request(&mut self) {
         self.phase = Phase::Request;
         self.frame.clear();
-        encode_request(COMMAND_CONNECT, &self.destination, &mut self.frame);
+        encode_request(self.command, &self.destination, &mut self.frame);
     }
 
-    /// Advances the handshake until it finishes or the transport returns `WouldBlock`.
-    ///
-    /// Retains partial frames and reads exactly through the SOCKS5 reply.
-    /// The caller discards the handshake if an error is returned.
-    pub fn advance(&mut self, stream: &mut (impl Read + Write)) -> io::Result<ConnectProgress> {
+    fn advance(&mut self, stream: &mut (impl Read + Write)) -> io::Result<ConnectProgress> {
         loop {
             if matches!(self.phase, Phase::Complete) {
                 return Ok(ConnectProgress::Complete);
@@ -122,20 +167,23 @@ impl<'a> ConnectHandshake<'a> {
                     self.read(Phase::AddressType, 1);
                 }
                 Phase::AddressType => match self.frame[0] {
-                    1 => self.read(Phase::Address, 6),
-                    4 => self.read(Phase::Address, 18),
-                    3 => self.read(Phase::DomainLength, 1),
+                    1 => self.read_tail(Phase::Address, 6),
+                    4 => self.read_tail(Phase::Address, 18),
+                    3 => self.read_tail(Phase::DomainLength, 1),
                     _ => return Err(invalid("unknown SOCKS5 address type")),
                 },
                 Phase::DomainLength => {
-                    let length = domain_length(self.frame[0])?;
-                    self.read(Phase::Domain, length + 2);
+                    let length = domain_length(self.frame[1])?;
+                    self.read_tail(Phase::Address, length + 2);
                 }
-                Phase::Domain => {
-                    check_domain(&self.frame[..self.frame.len() - 2])?;
+                Phase::Address => {
+                    if self.command == COMMAND_UDP_ASSOCIATE {
+                        self.relay = Some(read_address(&mut &self.frame[..])?);
+                    } else if self.frame[0] == 3 {
+                        check_domain(&self.frame[2..self.frame.len() - 2])?;
+                    }
                     self.phase = Phase::Complete;
                 }
-                Phase::Address => self.phase = Phase::Complete,
                 Phase::Complete => unreachable!(),
             }
         }
@@ -213,6 +261,29 @@ mod tests {
         let mut payload = Vec::new();
         stream.input.read_to_end(&mut payload)?;
         assert_eq!(payload, b"payload");
+        Ok(())
+    }
+
+    #[test]
+    fn udp_associate_parses_fragmented_relay_address() -> io::Result<()> {
+        let reply = b"\x05\x00\x05\x00\x00\x03\x05relay\x12\x34";
+        let mut stream = Fragmented {
+            input: Cursor::new(reply.as_slice()),
+            output: Vec::new(),
+            read_ready: true,
+            write_ready: true,
+        };
+        let mut handshake =
+            UdpAssociateHandshake::new(Address::Ip(SocketAddr::from(([0, 0, 0, 0], 0))), None);
+        while handshake.advance(&mut stream)? != ConnectProgress::Complete {}
+        assert_eq!(
+            stream.output,
+            b"\x05\x01\x00\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00"
+        );
+        assert_eq!(
+            handshake.take_relay(),
+            Some(Address::Domain("relay".into(), 0x1234))
+        );
         Ok(())
     }
 }
