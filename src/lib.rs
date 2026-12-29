@@ -371,14 +371,18 @@ pub fn encode_udp(payload: &[u8], destination: &Address) -> io::Result<Vec<u8>> 
     Ok(packet)
 }
 
-/// Encode a SOCKS5 UDP header and reserve room to append `payload_len` bytes.
-pub fn encode_udp_header(destination: &Address, payload_len: usize) -> io::Result<Vec<u8>> {
+/// Validate the destination and return the encoded SOCKS5 UDP datagram size.
+pub fn udp_packet_len(destination: &Address, payload_len: usize) -> io::Result<usize> {
     let header_len = 3 + validate_destination(destination)?;
-    let packet_len = header_len
+    header_len
         .checked_add(payload_len)
         .filter(|&len| len <= MAX_UDP_PACKET_SIZE)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"))?;
-    let mut packet = Vec::with_capacity(packet_len);
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"))
+}
+
+/// Encode a SOCKS5 UDP header and reserve room to append `payload_len` bytes.
+pub fn encode_udp_header(destination: &Address, payload_len: usize) -> io::Result<Vec<u8>> {
+    let mut packet = Vec::with_capacity(udp_packet_len(destination, payload_len)?);
     packet.extend_from_slice(&[0, 0, 0]);
     encode_address(destination, &mut packet);
     Ok(packet)

@@ -6,12 +6,60 @@
 use super::*;
 use completion::Operation;
 use std::collections::VecDeque;
-use winsocks5_core::{decode_udp, encode_udp_header};
+use std::sync::Weak;
+use winsocks5_core::{decode_udp, encode_udp_header, udp_packet_len};
 
 #[cfg(test)]
 const QUEUE_IDLE: Duration = Duration::from_millis(20);
 #[cfg(not(test))]
 const QUEUE_IDLE: Duration = Duration::from_secs(1);
+
+const MAX_QUEUE_OPERATIONS: usize = 128;
+const MAX_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UDP_OPERATIONS: usize = 1024;
+const MAX_UDP_OPERATION_BYTES: usize = 16 * 1024 * 1024;
+static UDP_USAGE: Mutex<Usage> = Mutex::new(Usage {
+    operations: 0,
+    bytes: 0,
+});
+
+#[derive(Default)]
+struct Usage {
+    operations: usize,
+    bytes: usize,
+}
+
+impl Usage {
+    fn admit(&self, bytes: usize, max_operations: usize, max_bytes: usize) -> bool {
+        self.operations < max_operations && bytes <= max_bytes - self.bytes
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.operations += 1;
+        self.bytes += bytes;
+    }
+
+    fn remove(&mut self, bytes: usize) {
+        self.operations -= 1;
+        self.bytes -= bytes;
+    }
+}
+
+struct Reservation {
+    queue: Weak<Queue>,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let queue = self.queue.upgrade();
+        let mut total = UDP_USAGE.lock().unwrap();
+        if let Some(queue) = queue.as_ref() {
+            queue.usage.lock().unwrap().remove(self.bytes);
+        }
+        total.remove(self.bytes);
+    }
+}
 
 struct Job {
     cancelled: Arc<AtomicBool>,
@@ -20,12 +68,29 @@ struct Job {
 #[derive(Default)]
 struct Queue {
     jobs: Mutex<VecDeque<Job>>,
+    usage: Mutex<Usage>,
     available: Condvar,
     running: AtomicBool,
     #[cfg(test)]
     exit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Queue {
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Reservation> {
+        let mut total = UDP_USAGE.lock().unwrap();
+        let mut local = self.usage.lock().unwrap();
+        if !local.admit(bytes, MAX_QUEUE_OPERATIONS, MAX_QUEUE_BYTES)
+            || !total.admit(bytes, MAX_UDP_OPERATIONS, MAX_UDP_OPERATION_BYTES)
+        {
+            return Err(WSAENOBUFS);
+        }
+        local.add(bytes);
+        total.add(bytes);
+        Ok(Reservation {
+            queue: Arc::downgrade(self),
+            bytes,
+        })
+    }
+
     fn submit(
         self: &Arc<Self>,
         cancelled: Arc<AtomicBool>,
@@ -540,17 +605,16 @@ fn buffers(p: *const WSABUF, n: u32) -> Result<BufferRanges> {
     Ok(out)
 }
 
-fn schedule<T>(
+fn schedule<T, D>(
     s: SOCKET,
     ov: *mut OVERLAPPED,
     cb: Callback,
     expected: Option<&Entry>,
-    prepare: impl FnOnce(&State) -> Result<(Arc<Queue>, T)>,
-    make_job: impl FnOnce(Socket, Operation, T) -> Box<dyn FnOnce() + Send>,
-) -> Result<()>
-where
-    T: Send + 'static,
-{
+    bytes: usize,
+    select: impl FnOnce(&State) -> Result<(Arc<Queue>, T)>,
+    prepare: impl FnOnce(T) -> Result<D>,
+    make_job: impl FnOnce(Socket, Operation, D, Reservation) -> Box<dyn FnOnce() + Send>,
+) -> Result<()> {
     let mut sockets = SOCKETS.lock().unwrap();
     if let Some(expected) = expected
         && sockets
@@ -560,14 +624,16 @@ where
         return Err(WSA_OPERATION_ABORTED);
     }
     let entry = entry_locked(&mut sockets, s)?;
-    let (queue, data) = {
+    let (queue, selected) = {
         let st = entry.lock().unwrap();
-        prepare(&st)?
+        select(&st)?
     };
+    let reservation = queue.reserve(bytes)?;
+    let data = prepare(selected)?;
     let socket = duplicate(s)?;
     let op = Operation::new(&entry, ov, cb)?;
     let cancelled = op.cancelled.clone();
-    let job = make_job(socket, op, data);
+    let job = make_job(socket, op, data, reservation);
     #[cfg(test)]
     test_gate::reach(test_gate::UDP_SUBMIT);
     // Keep the shared socket table locked until the job is visible to
@@ -602,16 +668,20 @@ fn submit_send(
         }
         count = count.saturating_add(buffer.len as usize);
     }
-    let mut packet =
-        encode_udp_header(&Address::Ip(canonical_address(peer)), count).map_err(|_| WSAEMSGSIZE)?;
-    for buffer in buffers {
-        if buffer.len != 0 {
-            packet.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(buffer.buf, buffer.len as usize)
-            });
+    let destination = Address::Ip(canonical_address(peer));
+    let prepare_packet = || -> Result<Vec<u8>> {
+        let mut packet = encode_udp_header(&destination, count).map_err(|_| WSAEMSGSIZE)?;
+        for buffer in buffers {
+            if buffer.len != 0 {
+                packet.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(buffer.buf, buffer.len as usize)
+                });
+            }
         }
-    }
+        Ok(packet)
+    };
     if ov.is_null() {
+        let packet = prepare_packet()?;
         let datagram = io.into_datagram(s)?;
         transmit(
             s,
@@ -629,6 +699,7 @@ fn submit_send(
         ov,
         cb,
         io.datagram.as_ref().map(|datagram| &datagram.entry),
+        udp_packet_len(&destination, count).map_err(|_| WSAEMSGSIZE)?,
         |st| {
             io_peer(st)?;
             if st.kind != SOCK_DGRAM {
@@ -638,7 +709,8 @@ fn submit_send(
             let queue = session.sends.clone();
             Ok((queue, session))
         },
-        move |socket, op, session| {
+        |session| Ok((session, prepare_packet()?)),
+        move |socket, op, (session, packet), reservation| {
             Box::new(move || {
                 let result = if op.cancelled.load(Ordering::Acquire) {
                     Err(WSA_OPERATION_ABORTED)
@@ -653,6 +725,9 @@ fn submit_send(
                         Some(&op),
                     )
                 };
+                drop(packet);
+                drop(socket);
+                drop(reservation);
                 op.finish(result.map(|_| count), 0)
             })
         },
@@ -895,6 +970,9 @@ fn submit_receive(
         unsafe { *flags = request.flags };
         return result;
     }
+    if p.is_null() || n == 0 {
+        return Err(WSAEFAULT);
+    }
     let from = from as usize;
     let len = len as usize;
     schedule(
@@ -902,6 +980,11 @@ fn submit_receive(
         ov,
         cb,
         io.datagram.as_ref().map(|datagram| &datagram.entry),
+        if n == 1 {
+            0
+        } else {
+            (n as usize).saturating_mul(2 * size_of::<(usize, usize)>())
+        },
         |st| {
             io_peer(st)?;
             if st.kind != SOCK_DGRAM {
@@ -909,10 +992,10 @@ fn submit_receive(
             }
             let session = st.udp.clone();
             let queue = session.reads.clone();
-            let ranges = buffers(p, n)?;
-            Ok((queue, (session, ranges, unsafe { *flags })))
+            Ok((queue, session))
         },
-        move |socket, op, (session, ranges, flags)| {
+        |session| Ok((session, buffers(p, n)?, unsafe { *flags })),
+        move |socket, op, (session, ranges, flags), reservation| {
             let mut request = Receive {
                 original: s,
                 session,
@@ -924,7 +1007,11 @@ fn submit_receive(
             };
             Box::new(move || {
                 let result = request.read(socket.as_raw_socket() as _, Some(&op));
-                op.finish(result, request.flags);
+                let flags = request.flags;
+                drop(request);
+                drop(socket);
+                drop(reservation);
+                op.finish(result, flags);
             })
         },
     )?;
@@ -1058,13 +1145,15 @@ mod tests {
         let expected = state(s).unwrap();
         let replacement = new_socket_entry(s).unwrap();
         SOCKETS.lock().unwrap().insert(s, replacement);
-        let result = schedule::<()>(
+        let result = schedule::<(), ()>(
             s,
             &mut OVERLAPPED::default(),
             None,
             Some(&expected),
+            0,
             |_| panic!("replacement socket used for the operation"),
-            |_, _, ()| unreachable!(),
+            Ok,
+            |_, _, (), _| unreachable!(),
         );
         SOCKETS.lock().unwrap().remove(&s);
         assert_eq!(result, Err(WSA_OPERATION_ABORTED));
@@ -1269,6 +1358,7 @@ mod tests {
                 ov,
                 None,
                 None,
+                0,
                 |st| {
                     if st.closed {
                         return Err(WSA_OPERATION_ABORTED);
@@ -1277,8 +1367,10 @@ mod tests {
                     let queue = session.sends.clone();
                     Ok((queue, session))
                 },
-                move |_socket, op, _session| {
+                Ok,
+                move |_socket, op, _session, reservation| {
                     Box::new(move || {
+                        drop(reservation);
                         op.finish(Ok(1), 0);
                         let _ = done_tx.send(());
                     })
@@ -1365,9 +1457,12 @@ mod tests {
                 second_addr as *mut OVERLAPPED,
                 None,
                 None,
+                0,
                 |st| Ok((st.udp.sends.clone(), ())),
-                move |_socket, op, ()| {
+                Ok,
+                move |_socket, op, (), reservation| {
                     Box::new(move || {
+                        drop(reservation);
                         op.finish(Ok(0), 0);
                         done_tx.send(()).unwrap();
                     })
@@ -1401,5 +1496,19 @@ mod tests {
         termination_observes_registered_job(false);
         termination_observes_registered_job(true);
         cancel_lookup_serializes_new_submission();
+    }
+    #[test]
+    fn udp_queue_limits_operation_count_and_bytes_until_release() {
+        let queue = Arc::new(Queue::default());
+        let mut operations: Vec<_> = (0..MAX_QUEUE_OPERATIONS)
+            .map(|_| queue.reserve(0).unwrap())
+            .collect();
+        assert!(matches!(queue.reserve(0), Err(WSAENOBUFS)));
+        drop(operations.pop());
+        let full = queue.reserve(MAX_QUEUE_BYTES).unwrap();
+        drop(operations);
+        assert!(matches!(queue.reserve(1), Err(WSAENOBUFS)));
+        drop(full);
+        assert!(queue.reserve(1).is_ok());
     }
 }
