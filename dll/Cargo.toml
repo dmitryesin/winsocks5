@@ -21,3 +21,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+find-msvc-tools = "0.1"
+

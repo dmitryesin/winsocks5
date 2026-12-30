@@ -145,6 +145,7 @@ dependencies = [
 name = "winsocks5"
 version = "0.1.0"
 dependencies = [
+ "find-msvc-tools",
  "minhook",
  "socket2",
  "windows-sys",

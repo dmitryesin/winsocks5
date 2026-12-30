@@ -61,7 +61,7 @@ When using `decode_udp` with an existing socket, verify the sender is the expect
 ### Requirements
 
 - Rust and Cargo with support for edition 2024.
-- For the DLL: Windows x64, the Rust MSVC toolchain, and Visual Studio Build Tools.
+- For the DLL: Windows x64, the Rust MSVC toolchain, Visual Studio Build Tools, and the Windows SDK with the resource compiler (`rc.exe`).
 - A SOCKS5 proxy. UDP requires a proxy that supports UDP ASSOCIATE.
 
 ### Build and test

@@ -1,0 +1,29 @@
+// Copyright (C) 2026 Dmitry Esin
+// SPDX-License-Identifier: GPL-3.0-only
+// This software is provided without warranty. See LICENSE for details.
+
+LANGUAGE 9, 1
+
+1 VERSIONINFO
+FILEVERSION @NUMERIC_VERSION@
+PRODUCTVERSION @NUMERIC_VERSION@
+FILEOS 0x00040004
+FILETYPE 0x00000002
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Winsocks5"
+            VALUE "FileVersion", "@FILE_VERSION@"
+            VALUE "ProductName", "Winsocks5"
+            VALUE "ProductVersion", "@PRODUCT_VERSION@"
+            VALUE "LegalCopyright", "Copyright © 2026 Dmitry Esin"
+            VALUE "OriginalFilename", "winsocks5.dll"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
