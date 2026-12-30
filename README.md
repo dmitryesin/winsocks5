@@ -188,4 +188,5 @@ winsocks5/
 
 ## License
 
-Distributed under the GNU General Public License version 3.0. See [LICENSE](LICENSE) for the full text. Third-party dependencies have their own licenses.
+Winsocks5 is licensed under the [GNU General Public License version 3.0 only](LICENSE).
+The Windows DLL embeds a copy of this license and the [third-party notices](THIRD-PARTY-NOTICES.txt).

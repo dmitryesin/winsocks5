@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo::rerun-if-changed=version.rc");
     println!("cargo::rerun-if-changed=Cargo.toml");
+    println!("cargo::rerun-if-changed=../LICENSE");
+    println!("cargo::rerun-if-changed=../THIRD-PARTY-NOTICES.txt");
 
     let target = env::var("TARGET").unwrap();
     if !target.ends_with("-windows-msvc") {
@@ -40,15 +42,19 @@ fn main() {
         .replace("@NUMERIC_VERSION@", &format!("{major},{minor},{patch},0"))
         .replace("@FILE_VERSION@", &format!("{major}.{minor}.{patch}.0"))
         .replace("@PRODUCT_VERSION@", env!("CARGO_PKG_VERSION"));
-    fs::write(&source, script).expect("could not write VERSIONINFO resource script");
+    fs::write(&source, script).expect("could not write the DLL resource script");
 
     let status = rc
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."))
         .args(["/nologo", "/c", "65001", "/fo"])
         .arg(&resource)
         .arg(&source)
         .status()
         .expect("could not run rc.exe from the Windows SDK");
-    assert!(status.success(), "VERSIONINFO compilation failed: {status}");
+    assert!(
+        status.success(),
+        "DLL resource compilation failed: {status}"
+    );
 
     println!("cargo::rustc-link-arg-cdylib={}", resource.display());
 }
