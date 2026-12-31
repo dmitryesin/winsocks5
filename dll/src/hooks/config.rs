@@ -72,8 +72,8 @@ fn parse_environment(values: [Option<String>; 6]) -> Result<Config> {
         Some(Credentials { username, password })
     };
     let proxy_dns = match dns.as_deref() {
-        None | Some("1") => true,
-        Some("0") => false,
+        Some("1") => true,
+        None | Some("0") => false,
         Some(_) => return Err(WSAEINVAL),
     };
     if !valid_proxy(proxy) {
@@ -97,7 +97,7 @@ mod environment_tests {
             cfg.client
                 == Socks5Client::new(cfg.client.proxy(), cfg.client.timeout(), None).unwrap()
         );
-        assert!(cfg.proxy_dns);
+        assert!(!cfg.proxy_dns);
         let values = || {
             [
                 Some("127.0.0.1".into()),
@@ -122,7 +122,7 @@ mod environment_tests {
                 )
                 .unwrap()
         );
-        assert!(cfg.proxy_dns);
+        assert!(!cfg.proxy_dns);
         for (value, expected) in [("1", true), ("0", false)] {
             let mut input = values();
             input[5] = Some(value.into());
