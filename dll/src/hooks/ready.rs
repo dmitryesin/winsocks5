@@ -392,10 +392,14 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
                 _ => {
                     native.push(*fd);
                     indices.push(index);
-                    if session.is_some_and(|session| {
-                        session.uses_receive_queue(fd.fd, phase) && session.has_datagrams()
-                    }) {
-                        fd.revents = POLLRDNORM;
+                    if let Some(session) = session
+                        && session.uses_receive_queue(fd.fd, phase)
+                    {
+                        if session.has_datagrams() {
+                            fd.revents = POLLRDNORM;
+                        } else if session.check_receive_control().is_err() {
+                            fd.revents = POLLERR;
+                        }
                     }
                 }
             }
@@ -531,7 +535,7 @@ pub(super) fn select_sets(
                         if datagrams
                             && i == 0
                             && let Some((_, session)) = udp::availability(s)
-                            && session.has_datagrams()
+                            && (session.has_datagrams() || session.check_receive_control().is_err())
                         {
                             buffered_reads.push(s);
                         }

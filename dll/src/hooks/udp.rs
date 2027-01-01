@@ -15,6 +15,7 @@ mod resolve;
 #[derive(Default)]
 pub(super) struct Session {
     relay: OnceLock<Result<(TcpStream, SocketAddr)>>,
+    control_lost: AtomicBool,
     opening: association::Opening,
     address_family: OnceLock<i32>,
     starting: AtomicBool,
@@ -43,8 +44,26 @@ impl Session {
         if association::cancelled(self, op) {
             return Err(WSA_OPERATION_ABORTED);
         }
-        check_control(control)?;
+        self.probe_control(control)?;
         Ok(*relay)
+    }
+
+    fn probe_control(&self, control: &TcpStream) -> Result<()> {
+        if self.control_lost.load(Ordering::Acquire) {
+            return Err(WSAECONNRESET);
+        }
+        let result = check_control(control);
+        if result == Err(WSAECONNRESET) {
+            self.control_lost.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(super) fn check_receive_control(&self) -> Result<()> {
+        if let Some(Ok((control, _))) = self.relay.get() {
+            self.probe_control(control)?;
+        }
+        Ok(())
     }
 
     fn socket_family(&self, s: SOCKET) -> Result<SocketFamily> {
@@ -772,6 +791,7 @@ impl Receive {
                 return result;
             }
             drop(queue);
+            session.check_receive_control()?;
             if !bound_checked {
                 let socket = unsafe { BorrowedSocket::borrow_raw(s as _) };
                 SockRef::from(&socket).local_addr().map_err(error)?;

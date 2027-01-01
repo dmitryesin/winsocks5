@@ -1709,8 +1709,7 @@ fn udp_closed_relay(l: &TcpListener) {
     server.join().unwrap();
 }
 
-fn udp_control_disconnect(l: &TcpListener) {
-    let (closed_tx, closed_rx) = mpsc::channel();
+fn udp_with_control(l: &TcpListener) -> (UdpSocket, TcpStream, UdpSocket) {
     let server_listener = l.try_clone().unwrap();
     let server = thread::spawn(move || {
         let (mut control, _) = server_listener.accept().unwrap();
@@ -1729,12 +1728,95 @@ fn udp_control_disconnect(l: &TcpListener) {
             .unwrap();
         let mut data = [0; 64];
         relay.recv_from(&mut data).unwrap();
-        drop(control);
-        closed_tx.send(()).unwrap();
+        (control, relay)
     });
     let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
     sock.send_to(b"first", TARGET).unwrap();
-    closed_rx.recv_timeout(TIME).unwrap();
+    let (control, relay) = server.join().unwrap();
+    (sock, control, relay)
+}
+
+fn udp_control_loss_during_receive(l: &TcpListener, reset: bool) {
+    let (sock, control, _relay) = udp_with_control(l);
+    if reset {
+        SockRef::from(&control)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+    }
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    let s = sock.as_raw_socket() as SOCKET;
+    let event = unsafe { WSACreateEvent() } as HANDLE;
+    assert!(!event.is_null());
+    let _event = unsafe { OwnedHandle::from_raw_handle(event) };
+    // Keep storage alive even if the test times out with a pending receive.
+    let pending = Box::into_raw(Box::new((OVERLAPPED::default(), [0u8; 4])));
+    let (ov, data) = unsafe { &mut *pending };
+    ov.hEvent = event;
+    let buf = WSABUF {
+        buf: data.as_mut_ptr(),
+        len: 4,
+    };
+    let mut flags = 0;
+    unsafe {
+        assert_eq!(
+            WSARecvFrom(
+                s,
+                &buf,
+                1,
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                null_mut(),
+                ov,
+                None
+            ),
+            SOCKET_ERROR
+        );
+        assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
+    }
+    thread::scope(|scope| {
+        let select_wait = scope.spawn(|| wait_udp_readable(&sock, false, 3000));
+        let poll_wait = scope.spawn(|| {
+            let mut fd = WSAPOLLFD {
+                fd: s,
+                events: POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { WSAPoll(&mut fd, 1, 3000) }, 1);
+            assert_ne!(fd.revents & POLLERR, 0);
+        });
+        let event_handle = event as usize;
+        scope.spawn(move || {
+            assert_eq!(
+                unsafe { WaitForSingleObject(event_handle as _, 100) },
+                WAIT_TIMEOUT
+            );
+            drop(control);
+        });
+        assert_eq!(
+            sock.recv_from(&mut [0; 4]).unwrap_err().raw_os_error(),
+            Some(WSAECONNRESET)
+        );
+        assert_eq!(select_wait.join().unwrap(), 1);
+        poll_wait.join().unwrap();
+    });
+    unsafe {
+        assert_eq!(WaitForSingleObject(event, 1000), WAIT_OBJECT_0);
+        let mut bytes = 0;
+        assert_eq!(WSAGetOverlappedResult(s, ov, &mut bytes, 0, &mut flags), 0);
+        assert_eq!(WSAGetLastError(), WSAECONNRESET);
+        drop(Box::from_raw(pending));
+    }
+    sock.set_nonblocking(true).unwrap();
+    assert_eq!(
+        sock.recv_from(&mut [0; 4]).unwrap_err().raw_os_error(),
+        Some(WSAECONNRESET)
+    );
+}
+
+fn udp_control_disconnect(l: &TcpListener) {
+    let (sock, control, _relay) = udp_with_control(l);
+    drop(control);
     let until = std::time::Instant::now() + TIME;
     loop {
         match sock.send_to(b"again", TARGET) {
@@ -1751,7 +1833,6 @@ fn udp_control_disconnect(l: &TcpListener) {
         sock.send_to(b"again", TARGET).unwrap_err().raw_os_error(),
         Some(WSAECONNRESET)
     );
-    server.join().unwrap();
     // Recovery requires a fresh socket and a fresh UDP association.
     let next_server = proxy(l, 3, 0);
     let next = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -1819,6 +1900,8 @@ fn winsock_end_to_end() {
     udp_silent_relay(&l);
     udp_closed_relay(&l);
     udp_control_disconnect(&l);
+    udp_control_loss_during_receive(&l, false);
+    udp_control_loss_during_receive(&l, true);
     eprintln!("UDP cancellation, close, callback");
     cancelled_udp();
     udp_callback(&l);

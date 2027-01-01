@@ -1,4 +1,5 @@
 mod common;
+mod exports;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -97,7 +98,8 @@ fn tcp_and_udp_through_real_proxy() {
     eprintln!("SOCKS5 core UDP exchange passed");
     drop(association);
     common::configure(SocketAddr::V4(proxy), 5);
-    assert_eq!(winsocks5::winsocks5_init(), 0);
+    let (init, _, _) = exports::load();
+    assert_eq!(init(), 0);
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
