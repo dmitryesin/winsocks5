@@ -730,6 +730,44 @@ pub(super) fn wsa_send(
     }
 }
 
+pub(super) fn wsa_send_msg(
+    s: SOCKET,
+    msg: *const WSAMSG,
+    flags: u32,
+    sent: *mut u32,
+    ov: *mut OVERLAPPED,
+    cb: Callback,
+    native: LPFN_WSASENDMSG,
+) -> i32 {
+    if msg.is_null() {
+        return fail(WSAEFAULT);
+    }
+    let m = unsafe { *msg };
+    match translated(s, m.name, m.namelen) {
+        Ok(Some((io, peer))) => {
+            if ov.is_null() && sent.is_null() {
+                return fail(WSAEFAULT);
+            }
+            if m.Control.len != 0 || flags != 0 {
+                return fail(WSAEOPNOTSUPP);
+            }
+            answer(
+                submit_send(
+                    SocketCall { s, ov, cb },
+                    io,
+                    m.lpBuffers,
+                    m.dwBufferCount,
+                    flags,
+                    peer,
+                ),
+                sent,
+            )
+        }
+        Ok(None) => unsafe { native.unwrap()(s, msg, flags, sent, ov, cb) },
+        Err(e) => fail(e),
+    }
+}
+
 struct Receive {
     original: SOCKET,
     session: Arc<Session>,
@@ -850,16 +888,42 @@ fn receive_timeout(s: SOCKET) -> Result<Option<Duration>> {
     Ok((timeout != 0).then(|| Duration::from_millis(u64::from(timeout))))
 }
 
+enum ReceiveFlags {
+    Winsock(*mut u32),
+    Message(*mut WSAMSG, *mut u32),
+}
+
+fn message_result(message: usize, request: &Receive, result: Result<usize>) -> (u32, usize) {
+    let mut flags = request.flags;
+    let mut partial = 0;
+    if message != 0 && (result.is_ok() || result == Err(WSAEMSGSIZE)) {
+        if result == Err(WSAEMSGSIZE) {
+            flags |= MSG_TRUNC;
+            partial = request.buffers.iter().map(|&(_, len)| len).sum();
+        }
+        let msg = message as *mut WSAMSG;
+        unsafe {
+            (*msg).dwFlags = flags;
+            (*msg).Control.len = 0;
+        }
+    }
+    (flags, partial)
+}
+
 fn submit_receive(
     call: SocketCall,
     io: SocketIo,
     p: *const WSABUF,
     n: u32,
-    flags: *mut u32,
+    output: ReceiveFlags,
     from: *mut SOCKADDR,
     len: *mut i32,
 ) -> Result<usize> {
     let s = call.s;
+    let (flags, message) = match output {
+        ReceiveFlags::Winsock(flags) => (flags, 0),
+        ReceiveFlags::Message(msg, _) => (unsafe { &raw mut (*msg).dwFlags }, msg as usize),
+    };
     if flags.is_null() || (!from.is_null() && len.is_null()) {
         return Err(WSAEFAULT);
     }
@@ -875,7 +939,15 @@ fn submit_receive(
             flags: unsafe { *flags },
         };
         let result = request.read(s, None);
-        unsafe { *flags = request.flags };
+        match output {
+            ReceiveFlags::Winsock(out) => unsafe { *out = request.flags },
+            ReceiveFlags::Message(_, read) => {
+                let (_, partial) = message_result(message, &request, result);
+                if result == Err(WSAEMSGSIZE) {
+                    unsafe { *read = partial as u32 };
+                }
+            }
+        }
         return result;
     }
     if p.is_null() || n == 0 {
@@ -905,11 +977,11 @@ fn submit_receive(
             };
             Box::new(move || {
                 let result = request.read(socket.as_raw_socket() as _, Some(&op));
-                let flags = request.flags;
+                let (flags, partial) = message_result(message, &request, result);
                 drop(request);
                 drop(socket);
                 drop(reservation);
-                op.finish(result, flags);
+                op.finish_with_partial(result, flags, partial);
             })
         },
     )?;
@@ -951,7 +1023,7 @@ fn recv_datagram(
         io,
         &buf,
         1,
-        &mut (f as u32),
+        ReceiveFlags::Winsock(&mut (f as u32)),
         from,
         l,
     )
@@ -978,13 +1050,52 @@ pub(super) fn wsa_recv_from(
 ) -> i32 {
     match SocketIo::get(s) {
         Ok(io) if io.is_datagram(s) => answer(
-            submit_receive(SocketCall { s, ov, cb }, io, p, n, f, from, l),
+            submit_receive(
+                SocketCall { s, ov, cb },
+                io,
+                p,
+                n,
+                ReceiveFlags::Winsock(f),
+                from,
+                l,
+            ),
             read,
         ),
         Ok(_) => unsafe { WSARecvFrom(s, p, n, read, f, from, l, ov, cb) },
         Err(e) => fail(e),
     }
 }
+pub(super) fn wsa_recv_msg(
+    s: SOCKET,
+    msg: *mut WSAMSG,
+    read: *mut u32,
+    ov: *mut OVERLAPPED,
+    cb: Callback,
+    native: LPFN_WSARECVMSG,
+) -> i32 {
+    let io = match SocketIo::get(s) {
+        Ok(io) if io.is_datagram(s) => io,
+        Ok(_) => return unsafe { native.unwrap()(s, msg, read, ov, cb) },
+        Err(e) => return fail(e),
+    };
+    if msg.is_null() || (ov.is_null() && read.is_null()) {
+        return fail(WSAEFAULT);
+    }
+    let m = unsafe { *msg };
+    answer(
+        submit_receive(
+            SocketCall { s, ov, cb },
+            io,
+            m.lpBuffers,
+            m.dwBufferCount,
+            ReceiveFlags::Message(msg, read),
+            m.name,
+            unsafe { &raw mut (*msg).namelen },
+        ),
+        read,
+    )
+}
+
 pub(super) fn wsa_recv(
     s: SOCKET,
     p: *const WSABUF,
@@ -1001,7 +1112,7 @@ pub(super) fn wsa_recv(
                 io,
                 p,
                 n,
-                f,
+                ReceiveFlags::Winsock(f),
                 null_mut(),
                 null_mut(),
             ),

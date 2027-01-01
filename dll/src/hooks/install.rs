@@ -36,7 +36,7 @@ pub(crate) fn initialize() -> i32 {
 }
 
 macro_rules! hook {
-    ($list:ident, $target:expr, $handler:path, ($($arg:ident: $ty:ty),*) -> $ret:ty) => {{
+    ($list:ident, $target:expr, $handler:path, ($($arg:ident: $ty:ty),*) -> $ret:ty $(, $native:ident)?) => {{
         type Api = unsafe extern "system" fn($($ty),*) -> $ret;
         static ORIGINAL: OnceLock<(Api, Api)> = OnceLock::new();
         static RETAINED: AtomicBool = AtomicBool::new(false);
@@ -59,7 +59,9 @@ macro_rules! hook {
             if INSIDE.get() {
                 return unsafe { (ORIGINAL.get().unwrap().1)($($arg),*) };
             }
-            internal(|| $handler($($arg),*))
+            // Extension functions must fall back to their own provider's trampoline.
+            $(let $native = ORIGINAL.get().unwrap().1;)?
+            internal(|| $handler($($arg),* $(, Some($native))?))
         }
         let api: Api = $target;
         let target = api as *mut c_void;
@@ -106,27 +108,41 @@ fn install(cfg: Config) -> Result<()> {
     })
 }
 
+macro_rules! extension {
+    ($probe:ident, $id:ident, $ty:ty) => {{
+        let mut function: $ty = None;
+        let mut bytes = 0;
+        let rc = unsafe {
+            WSAIoctl(
+                $probe.as_raw_socket() as _,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                ptr::from_ref(&$id).cast(),
+                size_of_val(&$id) as u32,
+                (&raw mut function).cast(),
+                size_of::<$ty>() as u32,
+                &mut bytes,
+                null_mut(),
+                None,
+            )
+        };
+        if rc != 0 {
+            return Err(last());
+        }
+        if bytes as usize != size_of::<$ty>() {
+            return Err(WSAEOPNOTSUPP);
+        }
+        function.ok_or(WSAEOPNOTSUPP)?
+    }};
+}
+
 fn install_with_activation(cfg: Config, apply: impl FnOnce() -> Result<()>) -> Result<()> {
     let probe = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(error)?;
-    let mut ex: LPFN_CONNECTEX = None;
-    let rc = unsafe {
-        WSAIoctl(
-            probe.as_raw_socket() as _,
-            SIO_GET_EXTENSION_FUNCTION_POINTER,
-            (&WSAID_CONNECTEX as *const windows_sys::core::GUID).cast(),
-            16,
-            (&mut ex as *mut LPFN_CONNECTEX).cast(),
-            size_of::<LPFN_CONNECTEX>() as u32,
-            &mut 0,
-            null_mut(),
-            None,
-        )
-    };
-    if rc != 0 {
-        return Err(last());
-    }
-    let ex = ex.ok_or(WSAEOPNOTSUPP)?;
+    let ex = extension!(probe, WSAID_CONNECTEX, LPFN_CONNECTEX);
     tcp::CONNECT_EX.set(ex).unwrap();
+    drop(probe);
+    let probe = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).map_err(error)?;
+    let send_msg = extension!(probe, WSAID_WSASENDMSG, LPFN_WSASENDMSG);
+    let recv_msg = extension!(probe, WSAID_WSARECVMSG, LPFN_WSARECVMSG);
     drop(probe);
     let _activation = HOOK_ACTIVATION
         .lock()
@@ -257,6 +273,21 @@ fn install_with_activation(cfg: Config, apply: impl FnOnce() -> Result<()>) -> R
         ) -> i32
     );
     hook!(list, recv, udp::receive, (s: SOCKET, p: *mut u8, n: i32, f: i32) -> i32);
+    macro_rules! hook_send_msg {
+        ($api:expr) => {
+            hook!(list, $api, udp::wsa_send_msg, (
+                s: SOCKET, msg: *const WSAMSG, flags: u32, sent: *mut u32,
+                ov: *mut OVERLAPPED, cb: Callback
+            ) -> i32, native)
+        };
+    }
+    hook_send_msg!(WSASendMsg);
+    if send_msg as *mut c_void != WSASendMsg as *mut c_void {
+        hook_send_msg!(send_msg);
+    }
+    hook!(list, recv_msg, udp::wsa_recv_msg, (
+        s: SOCKET, msg: *mut WSAMSG, read: *mut u32, ov: *mut OVERLAPPED, cb: Callback
+    ) -> i32, native);
     hook!(
         list,
         WSASendTo,

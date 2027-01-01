@@ -249,7 +249,11 @@ impl Operation {
         })
     }
 
-    pub(super) fn finish(mut self, result: Result<usize>, flags: u32) {
+    pub(super) fn finish(self, result: Result<usize>, flags: u32) {
+        self.finish_with_partial(result, flags, 0)
+    }
+
+    pub(super) fn finish_with_partial(mut self, result: Result<usize>, flags: u32, partial: usize) {
         let mut st = self.entry.lock().unwrap();
         if !st
             .pending
@@ -263,7 +267,7 @@ impl Operation {
         } else {
             match result {
                 Ok(n) => (0, n),
-                Err(e) => (e, 0),
+                Err(e) => (e, partial),
             }
         };
         let nt = status(code);

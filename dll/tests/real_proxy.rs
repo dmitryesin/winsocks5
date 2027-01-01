@@ -1,5 +1,7 @@
 mod common;
 mod exports;
+#[path = "common/msg.rs"]
+mod msg;
 use socket2::{Domain, Socket, Type};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -33,7 +35,7 @@ fn proxy_echo_helper() {
         assert_eq!(&buf, b"ping");
         client.write_all(b"pong").unwrap();
     });
-    for _ in 0..2 {
+    for _ in 0..3 {
         let mut buf = [0; 32];
         let (n, peer) = udp.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ping");
@@ -136,5 +138,11 @@ fn tcp_and_udp_through_real_proxy() {
         .expect("hooked UDP exchange timed out or failed");
     assert_eq!(&buf[..n], b"pong");
     assert_eq!(source, udp_target);
+    assert_eq!(
+        msg::send_msg(&socket, udp_target, b"ping", false).unwrap(),
+        4
+    );
+    msg::check_reply(&socket, udp_target, b"pong");
+    eprintln!("hooked WSASendMsg and WSARecvMsg exchange passed");
     assert!(child.wait().unwrap().success());
 }

@@ -1,5 +1,7 @@
 mod common;
 mod exports;
+#[path = "common/msg.rs"]
+mod msg;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     io::{Read, Write},
@@ -147,7 +149,7 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
         reply[20..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
         control.write_all(&reply).unwrap();
 
-        for payload in [b"ping", b"pong"] {
+        for payload in [b"ping", b"msg6", b"pong"] {
             let mut packet = [0; 64];
             let (len, from) = relay.recv_from(&mut packet).unwrap();
             assert_eq!(&packet[..3], &[0, 0, 0]);
@@ -224,6 +226,8 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     let mut data = [0; 4];
     assert_eq!(udp.recv_from(&mut data).unwrap(), (4, target));
     assert_eq!(&data, b"ping");
+    assert_eq!(msg::send_msg(&udp, target, b"msg6", false).unwrap(), 4);
+    msg::check_reply(&udp, target, b"msg6");
     let port = udp.local_addr().unwrap().port();
     udp.connect(multicast).unwrap();
     assert_eq!(udp.peer_addr().unwrap(), SocketAddr::V6(multicast));
