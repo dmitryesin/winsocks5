@@ -385,12 +385,24 @@ fn connection_target(
     Ok(proxy_target(unsafe { address(ptr, len) }, kind)?.map(|addr| (addr, kind)))
 }
 
-fn finish_direct_connect(s: SOCKET, rc: i32) -> i32 {
+fn direct_connect(s: SOCKET, connect_native: impl FnOnce() -> i32) -> i32 {
+    let entry = lookup(s);
+    let rc = connect_native();
     if rc == 0
-        && let Some(st) = lookup(s)
+        && let Some(entry) = entry
     {
-        let mut st = st.lock().unwrap();
-        st.udp.set_receive_peer(None);
+        let mut st = entry.lock().unwrap();
+        if st.closed {
+            return rc;
+        }
+        if st.kind == SOCK_DGRAM {
+            let saved = last();
+            let mut addr = SOCKADDR_STORAGE::default();
+            let mut len = size_of_val(&addr) as i32;
+            let connected = unsafe { getpeername(s, (&raw mut addr).cast(), &mut len) } == 0;
+            st.udp.set_receive_peer(None, connected);
+            unsafe { WSASetLastError(saved) };
+        }
         st.phase = Phase::Idle;
     }
     rc
@@ -402,7 +414,7 @@ fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
     }
     let (addr, kind) = match connection_target(s, ptr, len) {
         Ok(Some(target)) => target,
-        Ok(None) => return finish_direct_connect(s, unsafe { connect(s, ptr, len) }),
+        Ok(None) => return direct_connect(s, || unsafe { connect(s, ptr, len) }),
         Err(e) => return fail(e),
     };
     if addr.port() == 0 {
@@ -426,7 +438,7 @@ fn wsa_connect(
 ) -> i32 {
     if !a.is_null() || !b.is_null() || !c.is_null() || !d.is_null() {
         return match connection_target(s, p, n) {
-            Ok(None) => finish_direct_connect(s, unsafe { WSAConnect(s, p, n, a, b, c, d) }),
+            Ok(None) => direct_connect(s, || unsafe { WSAConnect(s, p, n, a, b, c, d) }),
             Ok(Some(_)) => fail(WSAEOPNOTSUPP),
             Err(e) => fail(e),
         };
@@ -439,6 +451,25 @@ mod lifecycle_tests {
     use super::*;
     use socket2::{Domain, Socket, Type};
     use std::os::windows::io::IntoRawSocket;
+
+    #[test]
+    fn late_direct_connect_does_not_reset_a_reused_handle() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let raw = socket.as_raw_socket() as SOCKET;
+        let old = state(raw).unwrap();
+        let replacement = new_socket_entry(raw).unwrap();
+        replacement.lock().unwrap().phase = Phase::Pending;
+        assert_eq!(
+            direct_connect(raw, || {
+                SOCKETS.lock().unwrap().insert(raw, replacement.clone());
+                old.lock().unwrap().closed = true;
+                0
+            }),
+            0
+        );
+        SOCKETS.lock().unwrap().remove(&raw);
+        assert!(matches!(replacement.lock().unwrap().phase, Phase::Pending));
+    }
 
     #[test]
     fn invalid_socket_is_not_registered() {

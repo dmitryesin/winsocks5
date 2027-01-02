@@ -133,6 +133,7 @@ fn status(code: i32) -> NTSTATUS {
     match code {
         0 => STATUS_SUCCESS,
         WSA_OPERATION_ABORTED => STATUS_CANCELLED,
+        WSAENOBUFS => STATUS_INSUFFICIENT_RESOURCES,
         WSAEMSGSIZE => STATUS_BUFFER_OVERFLOW,
         WSAECONNREFUSED => STATUS_CONNECTION_REFUSED,
         WSAECONNRESET => STATUS_CONNECTION_RESET,
@@ -337,6 +338,20 @@ mod tests {
     use socket2::{Domain, Socket, Type};
     use std::os::windows::io::IntoRawSocket;
     use std::sync::mpsc;
+
+    #[test]
+    fn exhausted_dns_ids_preserve_no_buffers_on_overlapped_completion() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let s = socket.into_raw_socket() as SOCKET;
+        let mut ov = OVERLAPPED::default();
+        let entry = state(s).unwrap();
+        let op = Operation::new(&entry, &mut ov, None).unwrap();
+        op.finish(Err(WSAENOBUFS), 0);
+        let rc = get_result(s, &ov, &mut 0, 0, &mut 0);
+        let error = last();
+        assert_eq!(close(s), 0);
+        assert_eq!((rc, error), (0, WSAENOBUFS));
+    }
 
     #[test]
     fn failed_iocp_post_preserves_the_io_result() {

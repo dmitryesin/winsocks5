@@ -1,8 +1,8 @@
 mod common;
 use socket2::{Domain, Socket, Type};
 use std::{
-    io::Read,
-    net::{SocketAddr, TcpListener},
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, UdpSocket},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -92,6 +92,7 @@ fn concurrent_pending_connections_release_resources() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     common::configure(listener.local_addr().unwrap(), 10);
+    unsafe { std::env::set_var("SOCKS5_PROXY_DNS_ADDRESS", "203.0.113.53") };
     assert_eq!(winsocks5::winsocks5_init(), 0);
     let baseline = metrics();
     let mut warm_handles = None;
@@ -155,5 +156,58 @@ fn concurrent_pending_connections_release_resources() {
                 "TCP handles accumulated after closing connections"
             );
         }
+    }
+    udp_dns_churn(listener, rounds);
+}
+
+fn udp_dns_churn(mut listener: TcpListener, rounds: usize) {
+    const SOCKETS: usize = 16;
+    const QUERIES: u16 = 256;
+    let wait = Some(Duration::from_secs(5));
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(wait).unwrap();
+    let [hi, lo] = relay.local_addr().unwrap().port().to_be_bytes();
+    listener.set_nonblocking(false).unwrap();
+    let target: SocketAddr = "192.0.2.3:53".parse().unwrap();
+    let mut warm_handles = None;
+    for round in 1..=rounds {
+        let server = thread::spawn(move || {
+            for _ in 0..SOCKETS {
+                let (mut control, _) = listener.accept().unwrap();
+                control.set_read_timeout(wait).unwrap();
+                let mut hello = [0; 3];
+                control.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                control.write_all(&[5, 0]).unwrap();
+                let mut request = [0; 10];
+                control.read_exact(&mut request).unwrap();
+                assert_eq!(request[..4], [5, 3, 0, 1]);
+                control
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, hi, lo])
+                    .unwrap();
+                // Closing the application socket must drop the association.
+                assert_eq!(control.read(&mut [0]).unwrap(), 0);
+            }
+            listener
+        });
+        for _ in 0..SOCKETS {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(wait).unwrap();
+            for id in 0..QUERIES {
+                let mut packet = [0; 12];
+                socket.send_to(&id.to_be_bytes(), target).unwrap();
+                let (n, from) = relay.recv_from(&mut packet).unwrap();
+                assert_eq!(n, packet.len());
+                assert_eq!(&packet[..10], &[0, 0, 0, 1, 203, 0, 113, 53, 0, 53]);
+                relay.send_to(&packet, from).unwrap();
+                let mut response = [0; 2];
+                assert_eq!(socket.recv_from(&mut response).unwrap(), (2, target));
+                assert_eq!(response, id.to_be_bytes());
+            }
+        }
+        listener = server.join().unwrap();
+        let after = metrics();
+        eprintln!("udp-dns round={round}: handles/working-set-bytes/threads after={after:?}");
+        assert!(after.0 <= *warm_handles.get_or_insert(after.0) + 4);
     }
 }

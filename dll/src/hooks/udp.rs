@@ -17,6 +17,7 @@ mod resolve;
 pub(super) struct Session {
     relay: OnceLock<Result<(TcpStream, SocketAddr)>>,
     control_lost: AtomicBool,
+    native_peer: AtomicBool,
     opening: association::Opening,
     address_family: OnceLock<i32>,
     starting: AtomicBool,
@@ -24,7 +25,7 @@ pub(super) struct Session {
     sends: Arc<Queue>,
     reads: Arc<Queue>,
     receive: Mutex<DatagramQueue>,
-    dns: OnceLock<Mutex<dns::Queries>>,
+    dns: OnceLock<Box<Mutex<dns::Queries>>>,
 }
 impl Session {
     pub(super) fn cancel_queued(&self) {
@@ -33,7 +34,9 @@ impl Session {
         self.opening.cancel(self);
     }
     pub(super) fn starting(&self) -> bool {
-        self.starting.load(Ordering::Acquire) && self.relay.get().is_none()
+        self.starting.load(Ordering::Acquire)
+            && self.relay.get().is_none()
+            && !self.native_peer.load(Ordering::Acquire)
     }
     fn open(&self, op: Option<&Operation>) -> Result<SocketAddr> {
         if association::cancelled(self, op) {
@@ -61,8 +64,22 @@ impl Session {
         result
     }
 
+    pub(super) fn receive_control(&self) -> Result<Option<&TcpStream>> {
+        if self.native_peer.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if self.control_lost.load(Ordering::Acquire) {
+            return Err(WSAECONNRESET);
+        }
+        Ok(self
+            .relay
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .map(|(stream, _)| stream))
+    }
+
     pub(super) fn check_receive_control(&self) -> Result<()> {
-        if let Some(Ok((control, _))) = self.relay.get() {
+        if let Some(control) = self.receive_control()? {
             self.probe_control(control)?;
         }
         Ok(())
@@ -81,11 +98,17 @@ impl Session {
     }
 
     fn relay(&self) -> Option<SocketAddr> {
+        // A connected native socket receives only its direct peer's datagrams.
+        if self.native_peer.load(Ordering::Acquire) {
+            return None;
+        }
         self.relay.get()?.as_ref().ok().map(|(_, addr)| *addr)
     }
 
-    pub(super) fn set_receive_peer(&self, peer: Option<SocketAddr>) {
-        *self.receive.lock().unwrap() = DatagramQueue {
+    pub(super) fn set_receive_peer(&self, peer: Option<SocketAddr>, native: bool) {
+        let mut receive = self.receive.lock().unwrap();
+        self.native_peer.store(native, Ordering::Release);
+        *receive = DatagramQueue {
             peer,
             ..Default::default()
         };
@@ -95,8 +118,8 @@ impl Session {
         !self.receive.lock().unwrap().packets.is_empty()
     }
 
-    pub(super) fn uses_receive_queue(&self, s: SOCKET, phase: Phase) -> bool {
-        self.relay().is_some() || (matches!(phase, Phase::Connected(_)) && kind(s) == SOCK_DGRAM)
+    pub(super) fn uses_receive_queue(&self, kind: i32, phase: Phase) -> bool {
+        kind == SOCK_DGRAM && (matches!(phase, Phase::Connected(_)) || self.relay().is_some())
     }
 }
 
@@ -285,18 +308,13 @@ fn native_datagram(s: SOCKET, packet: &mut [u8], flags: i32) -> Result<(usize, S
 
 pub(super) fn availability(s: SOCKET) -> Option<(Entry, Arc<Session>)> {
     let entry = lookup(s)?;
-    let session = receive_session(s, &entry)?;
+    let session = receive_session(&entry)?;
     Some((entry, session))
 }
 
-pub(super) fn receive_session(s: SOCKET, entry: &Entry) -> Option<Arc<Session>> {
+pub(super) fn receive_session(entry: &Entry) -> Option<Arc<Session>> {
     let st = entry.lock().unwrap();
-    if st.closed {
-        return None;
-    }
-    let (session, phase) = (st.udp.clone(), st.phase);
-    drop(st);
-    session.uses_receive_queue(s, phase).then_some(session)
+    (!st.closed && st.udp.uses_receive_queue(st.kind, st.phase)).then(|| st.udp.clone())
 }
 
 pub(super) fn available_bytes(s: SOCKET, session: &Session) -> Result<u32> {
@@ -391,6 +409,7 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
         .dns_target(addr.port())
         .unwrap_or_else(|| canonical_address(addr));
     udp_packet_len(&Address::Ip(target), 0).map_err(|_| WSAEINVAL)?;
+    let entry = state(s)?;
     let mut endpoint = SOCKADDR_STORAGE::default();
     let raw = (&mut endpoint as *mut SOCKADDR_STORAGE).cast();
     let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
@@ -412,10 +431,12 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
             return Err(last());
         }
     }
-    let entry = state(s)?;
     let mut st = entry.lock().unwrap();
+    if st.closed {
+        return Err(WSA_OPERATION_ABORTED);
+    }
     if !matches!(st.phase, Phase::Connected(peer) if peer == addr) {
-        st.udp.set_receive_peer(Some(addr));
+        st.udp.set_receive_peer(Some(addr), false);
     }
     st.phase = Phase::Connected(addr);
     Ok(())
@@ -459,11 +480,11 @@ fn transmit(
     }
     let binding = if let Some((original, offset)) = packet.dns {
         let queries = session.dns.get_or_init(Default::default);
-        let wire = queries
+        let lease = queries
             .lock()
             .unwrap()
             .reserve(original, &mut packet.bytes[offset..])?;
-        Some((queries, wire))
+        Some((queries, lease))
     } else {
         None
     };
@@ -480,8 +501,8 @@ fn transmit(
     };
     if sent as usize != packet.len() {
         let error = if sent < 0 { last() } else { WSAEMSGSIZE };
-        if let Some((queries, wire)) = binding {
-            queries.lock().unwrap().cancel(wire);
+        if let Some((queries, lease)) = binding {
+            queries.lock().unwrap().cancel(lease);
         }
         return Err(error);
     }

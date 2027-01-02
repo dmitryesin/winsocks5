@@ -14,6 +14,7 @@ use windows_sys::Win32::Networking::WinSock::{WSAEALREADY, WSAEINVAL};
 use winsocks5_core::{Address, decode_udp, encode_udp};
 
 const WAIT: Duration = Duration::from_secs(4);
+const CONCURRENT: u8 = 16;
 
 fn send_overlapped(sock: &UdpSocket, target: SocketAddr) {
     use std::os::windows::io::AsRawSocket;
@@ -124,6 +125,18 @@ fn serve(listener: TcpListener, resolver: SocketAddr, other: SocketAddr) {
     let (plain, from) = read(other);
     assert_eq!(plain, b"x");
     reply(&plain, other, from);
+    // Collect all requests before replying. IDs must be unique on the wire.
+    let mut batch = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..CONCURRENT {
+        let (body, from) = read(resolver);
+        assert_eq!(from, peer);
+        assert!(ids.insert([body[0], body[1]]));
+        batch.push(body);
+    }
+    for body in batch.iter().rev() {
+        reply(body, resolver, peer);
+    }
     let (connected, from) = read(resolver);
     reply(&first, resolver, from);
     reply(&connected, resolver, from);
@@ -156,7 +169,15 @@ fn dns_child() {
         std::env::set_var("SOCKS5_PROXY_DNS_ADDRESS", "invalid");
         assert_eq!(init(), WSAEINVAL);
         std::env::set_var("SOCKS5_PROXY_DNS_ADDRESS", ip);
-        assert_eq!(init(), 0);
+        let start = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(init(), 0);
+                });
+            }
+        });
         assert_eq!(init(), 0);
         std::env::remove_var("SOCKS5_PROXY_DNS_ADDRESS");
         assert_eq!(init(), WSAEALREADY);
@@ -190,6 +211,28 @@ fn dns_child() {
     assert_eq!(data, QUERY);
     sock.send_to(b"x", other).unwrap();
     msg::check_reply(&sock, other, b"x");
+    // Use the first letter of the DNS label as an independent sender tag.
+    let target_for = |i| SocketAddr::from(([192, 0, 2, i + 10], 53));
+    let start = std::sync::Barrier::new(CONCURRENT.into());
+    thread::scope(|scope| {
+        for i in 0..CONCURRENT {
+            let (sock, start) = (&sock, &start);
+            scope.spawn(move || {
+                let mut query = QUERY.to_vec();
+                query[13] = b'a' + i;
+                start.wait();
+                assert_eq!(sock.send_to(&query, target_for(i)).unwrap(), query.len());
+            });
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..CONCURRENT {
+        let (n, source) = sock.recv_from(&mut data).unwrap();
+        assert_eq!(n, QUERY.len());
+        assert_eq!(&data[..2], &QUERY[..2]);
+        assert_eq!(source, target_for(data[13] - b'a'));
+        assert!(seen.insert(source));
+    }
     sock.connect(second).unwrap();
     assert_eq!(sock.peer_addr().unwrap(), second);
     sock.send(QUERY).unwrap();

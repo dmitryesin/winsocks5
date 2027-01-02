@@ -188,6 +188,59 @@ mod environment_tests {
     use windows_sys::Win32::Networking::WinSock::{SOCK_DGRAM, SOCK_STREAM};
 
     #[test]
+    fn cross_family_dns_policy_matrix() {
+        use Route::*;
+        let family = [Direct, Proxy, Block(WSAEAFNOSUPPORT)];
+        let policy = [Direct, Proxy, Block(WSAEACCES)];
+        let mut cfg = parse_environment(Environment::default()).unwrap();
+        let router = "192.168.1.1:53".parse().unwrap();
+        let mapped = "[::ffff:192.168.1.1]:53".parse().unwrap();
+        let resolver = "[2001:db8::1]:53".parse().unwrap();
+        for modes in 0..3_usize.pow(5) {
+            cfg.ipv4 = family[modes % 3];
+            cfg.ipv6 = family[modes / 3 % 3];
+            cfg.tcp = policy[modes / 9 % 3];
+            cfg.udp = policy[modes / 27 % 3];
+            cfg.lan = policy[modes / 81];
+            for dns in [false, true] {
+                cfg.proxy_dns = dns;
+                for target in [None, Some(resolver)] {
+                    cfg.dns_address = target;
+                    for (bypass, skip_router, skip_resolver) in [
+                        ("", false, false),
+                        ("192.168.1.0/24", true, false),
+                        ("2001:db8::/32", false, true),
+                        ("0.0.0.0/0,::/0", true, true),
+                    ] {
+                        cfg.bypass = Bypass::parse(bypass).unwrap();
+                        for (kind, transport) in [(SOCK_STREAM, cfg.tcp), (SOCK_DGRAM, cfg.udp)] {
+                            // Original destination restrictions precede any replacement.
+                            let expected = match (cfg.ipv4, transport, cfg.lan) {
+                                (Block(e), _, _) | (_, Block(e), _) | (_, _, Block(e)) => Block(e),
+                                (Direct, _, _) | (_, Direct, _) => Direct,
+                                _ if !dns || skip_router => Direct,
+                                (_, _, lan) if target.is_none() => lan,
+                                _ => match cfg.ipv6 {
+                                    Block(e) => Block(e),
+                                    Proxy if !skip_resolver => Proxy,
+                                    _ => Block(WSAEACCES),
+                                },
+                            };
+                            for addr in [router, mapped] {
+                                assert_eq!(
+                                    destination_route(&cfg, addr, kind),
+                                    expected,
+                                    "{modes} {dns} {target:?} {bypass} {kind} {addr}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bypass_precedence_and_dns_override() {
         use Route::*;
         for kind in [SOCK_STREAM, SOCK_DGRAM] {

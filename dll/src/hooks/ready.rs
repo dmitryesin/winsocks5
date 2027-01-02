@@ -360,8 +360,10 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
     let mut native = Vec::with_capacity(fds.len());
     let mut indices = Vec::with_capacity(fds.len());
     let mut entries = Vec::with_capacity(fds.len());
+    let mut controls = Vec::new();
     loop {
         native.clear();
+        controls.clear();
         indices.clear();
         entries.clear();
         {
@@ -380,7 +382,8 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
                     }
                     let phase = readiness_for(&st, fd.events & POLLOUT != 0);
                     let session = (fd.events & POLLRDNORM != 0
-                        && !matches!(phase, Phase::Pending | Phase::Failed(_)))
+                        && !matches!(phase, Phase::Pending | Phase::Failed(_))
+                        && st.udp.uses_receive_queue(st.kind, phase))
                     .then(|| st.udp.clone());
                     (phase, session)
                 }
@@ -392,13 +395,17 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
                 _ => {
                     native.push(*fd);
                     indices.push(index);
-                    if let Some(session) = session
-                        && session.uses_receive_queue(fd.fd, phase)
-                    {
+                    if let Some(session) = session {
                         if session.has_datagrams() {
                             fd.revents = POLLRDNORM;
-                        } else if session.check_receive_control().is_err() {
-                            fd.revents = POLLERR;
+                        } else {
+                            match session.receive_control() {
+                                Ok(Some(control)) => {
+                                    controls.push((index, control.as_raw_socket() as SOCKET))
+                                }
+                                Ok(None) => {}
+                                Err(_) => fd.revents = POLLERR,
+                            }
                         }
                     }
                 }
@@ -416,6 +423,11 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
             } else {
                 remaining.min(slice).as_millis().max(1) as i32
             };
+            native.extend(controls.iter().map(|&(_, fd)| WSAPOLLFD {
+                fd,
+                events: POLLRDNORM,
+                revents: 0,
+            }));
             if unsafe { WSAPoll(native.as_mut_ptr(), native.len() as u32, timeout) } < 0 {
                 return SOCKET_ERROR;
             }
@@ -423,8 +435,17 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
             for fd in &native {
                 test_gate::reach_for(test_gate::POLL_REVALIDATE, fd.fd);
             }
-            revalidate_poll_entries(&mut entries, &indices, &mut native);
-            for (&index, fd) in indices.iter().zip(&native) {
+            let (data, control_events) = native.split_at_mut(indices.len());
+            for (&(index, _), fd) in controls.iter().zip(control_events) {
+                if fd.revents != 0
+                    && let Some(entry) = &entries[index]
+                    && entry.lock().unwrap().udp.check_receive_control().is_err()
+                {
+                    fds[index].revents |= POLLERR;
+                }
+            }
+            revalidate_poll_entries(&mut entries, &indices, data);
+            for (&index, fd) in indices.iter().zip(data) {
                 let mut events = fd.revents;
                 if events & POLLNVAL != 0 {
                     fds[index].revents = events;
@@ -432,7 +453,7 @@ fn poll_datagrams(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> i32 {
                 }
                 if fd.events & POLLRDNORM != 0
                     && let Some(entry) = &entries[index]
-                    && let Some(session) = udp::receive_session(fd.fd, entry)
+                    && let Some(session) = udp::receive_session(entry)
                 {
                     if events & POLLRDNORM != 0 {
                         match udp::queued_readable(fd.fd, &session) {

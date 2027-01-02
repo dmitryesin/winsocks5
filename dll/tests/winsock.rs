@@ -1838,6 +1838,32 @@ fn udp_control_disconnect(l: &TcpListener) {
         sock.send_to(b"again", TARGET).unwrap_err().raw_os_error(),
         Some(WSAECONNRESET)
     );
+    // A native reconnect must stop reporting errors from the old relay.
+    let direct = UdpSocket::bind("127.0.0.1:0").unwrap();
+    direct.set_read_timeout(Some(TIME)).unwrap();
+    sock.connect(direct.local_addr().unwrap()).unwrap();
+    sock.set_nonblocking(true).unwrap();
+    assert_eq!(
+        sock.recv(&mut [0]).unwrap_err().raw_os_error(),
+        Some(WSAEWOULDBLOCK)
+    );
+    for poll in [false, true] {
+        assert_eq!(wait_udp_readable(&sock, poll, 20), 0);
+    }
+    sock.set_nonblocking(false).unwrap();
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    sock.send(b"d").unwrap();
+    let (_, peer) = direct.recv_from(&mut [0]).unwrap();
+    direct.send_to(b"r", peer).unwrap();
+    let mut reply = [0];
+    assert_eq!(sock.recv(&mut reply).unwrap(), 1);
+    assert_eq!(&reply, b"r");
+    // Switching back must not silently reopen a failed association.
+    sock.connect(TARGET).unwrap();
+    assert_eq!(
+        sock.send(b"x").unwrap_err().raw_os_error(),
+        Some(WSAECONNRESET)
+    );
     // Recovery requires a fresh socket and a fresh UDP association.
     let next_server = proxy(l, 3, 0);
     let next = UdpSocket::bind("0.0.0.0:0").unwrap();
