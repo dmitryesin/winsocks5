@@ -1874,6 +1874,10 @@ fn transport_policy_child() {
         unsafe { std::env::set_var(name, value) };
         assert_eq!(init(), 0);
     }
+    check_ipv4_traffic(&listener, tcp_mode, udp_mode, WSAEACCES);
+}
+
+fn check_ipv4_traffic(listener: &TcpListener, tcp_mode: &str, udp_mode: &str, blocked: i32) {
     let local = std::env::var("WINSOCKS5_TEST_LOCAL_V4")
         .ok()
         .map(|ip| ip.parse::<Ipv4Addr>().unwrap());
@@ -1887,7 +1891,7 @@ fn transport_policy_child() {
             }
         }
         "1" => {
-            let server = proxy(&listener, 1, 0);
+            let server = proxy(listener, 1, 0);
             let sock = tcp_socket();
             sock.connect(&TARGET.into()).unwrap();
             exchange(sock, false);
@@ -1898,7 +1902,7 @@ fn transport_policy_child() {
             sock.set_nonblocking(true).unwrap();
             assert_eq!(
                 sock.connect(&TARGET.into()).unwrap_err().raw_os_error(),
-                Some(WSAEACCES)
+                Some(blocked)
             );
             sock.bind(&SocketAddr::from(([0; 4], 0)).into()).unwrap();
             let addr = SockAddr::from(TARGET);
@@ -1917,7 +1921,7 @@ fn transport_policy_child() {
                     ),
                     0
                 );
-                assert_eq!(WSAGetLastError(), WSAEACCES);
+                assert_eq!(WSAGetLastError(), blocked);
             }
         }
         _ => unreachable!(),
@@ -1943,25 +1947,25 @@ fn transport_policy_child() {
             }
         }
         "1" => {
-            udp(&listener, true, false);
-            udp(&listener, false, false);
+            udp(listener, true, false);
+            udp(listener, false, false);
         }
         "2" => {
             let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
             assert_eq!(
                 sock.connect(TARGET).unwrap_err().raw_os_error(),
-                Some(WSAEACCES)
+                Some(blocked)
             );
             assert_eq!(
                 sock.send_to(b"x", TARGET).unwrap_err().raw_os_error(),
-                Some(WSAEACCES)
+                Some(blocked)
             );
             for export in [false, true] {
                 assert_eq!(
                     msg::send_msg(&sock, TARGET, b"x", export)
                         .unwrap_err()
                         .raw_os_error(),
-                    Some(WSAEACCES)
+                    Some(blocked)
                 );
             }
             udp_loopback_direct();
@@ -1973,6 +1977,73 @@ fn transport_policy_child() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+#[ignore = "one process per IPv4 configuration"]
+fn ipv4_policy_child() {
+    let mode = std::env::var("WINSOCKS5_TEST_IPV4").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    common::configure(listener.local_addr().unwrap(), 3);
+    let (init, _, _) = exports::load();
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_IPV6", "1");
+        std::env::set_var("SOCKS5_PROXY_IPV4", "invalid");
+        assert_eq!(init(), WSAEINVAL);
+        std::env::set_var("SOCKS5_PROXY_IPV4", &mode);
+        assert_eq!(init(), 0);
+        std::env::remove_var("SOCKS5_PROXY_IPV4");
+        assert_eq!(init(), if mode == "1" { 0 } else { WSAEALREADY });
+    }
+    check_ipv4_traffic(&listener, &mode, &mode, WSAEAFNOSUPPORT);
+    listener.set_nonblocking(false).unwrap();
+    // Blocking IPv4 destinations must not disable the IPv4 SOCKS5 transport.
+    dual_stack(&listener);
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+    sock.set_only_v6(false).unwrap();
+    sock.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let sock = UdpSocket::from(sock);
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    let relay = udp_echo_proxy(&listener);
+    let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    sock.send_to(b"v6", v6).unwrap();
+    msg::check_reply(&sock, v6, b"v6");
+    let mapped: SocketAddr = "[::ffff:192.0.2.3]:443".parse().unwrap();
+    match mode.as_str() {
+        "2" => {
+            assert_eq!(
+                sock.send_to(b"x", mapped).unwrap_err().raw_os_error(),
+                Some(WSAEAFNOSUPPORT)
+            );
+            let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+            tcp.set_only_v6(false).unwrap();
+            assert_eq!(
+                tcp.connect(&mapped.into()).unwrap_err().raw_os_error(),
+                Some(WSAEAFNOSUPPORT)
+            );
+        }
+        "1" => {
+            sock.send_to(b"v4", mapped).unwrap();
+            msg::check_reply(&sock, mapped, b"v4");
+        }
+        "0" => {
+            if let Ok(ip) = std::env::var("WINSOCKS5_TEST_LOCAL_V4") {
+                let ip = ip.parse::<Ipv4Addr>().unwrap();
+                let sink = UdpSocket::bind((ip, 0)).unwrap();
+                sink.set_read_timeout(Some(TIME)).unwrap();
+                let target =
+                    SocketAddr::from((ip.to_ipv6_mapped(), sink.local_addr().unwrap().port()));
+                sock.send_to(b"v4", target).unwrap();
+                let (_, peer) = sink.recv_from(&mut [0; 2]).unwrap();
+                sink.send_to(b"reply", peer).unwrap();
+                msg::check_reply(&sock, target, b"reply");
+            }
+        }
+        _ => unreachable!(),
+    }
+    drop(sock);
+    relay.join().unwrap();
 }
 
 #[test]
@@ -2103,6 +2174,12 @@ fn check_lan_delivery(addr: SocketAddr, direct: bool) {
 #[test]
 fn winsock_end_to_end() {
     for mode in ["0", "1", "2"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "ipv4_policy_child", "--nocapture"])
+            .env("WINSOCKS5_TEST_IPV4", mode)
+            .status()
+            .unwrap();
+        assert!(status.success(), "IPv4 mode {mode}");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "lan_policy_child", "--nocapture"])
             .env("WINSOCKS5_TEST_LAN", mode)

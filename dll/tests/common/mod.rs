@@ -9,6 +9,7 @@ pub fn configure(proxy: SocketAddr, timeout_seconds: u32) {
         std::env::set_var("SOCKS5_PROXY_TIMEOUT", timeout_seconds.to_string());
         std::env::set_var("SOCKS5_PROXY_DNS", "1");
         std::env::remove_var("SOCKS5_PROXY_IPV6");
+        std::env::remove_var("SOCKS5_PROXY_IPV4");
         std::env::remove_var("SOCKS5_PROXY_TCP");
         std::env::remove_var("SOCKS5_PROXY_UDP");
         std::env::remove_var("SOCKS5_PROXY_LAN");

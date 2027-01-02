@@ -122,6 +122,7 @@ A return value of `0` indicates success; otherwise the function returns a Winsoc
 | `SOCKS5_PROXY_TIMEOUT` | Positive timeout in seconds, up to 4,294,967. | `30` |
 | `SOCKS5_PROXY_TCP` | Intercepted TCP connections, including `ConnectEx`. `0` direct, `1` normal proxy rules, `2` block with `WSAEACCES`. | `1` |
 | `SOCKS5_PROXY_UDP` | Intercepted UDP connections and datagrams. `0` direct, `1` normal proxy rules, `2` block with `WSAEACCES`. | `1` |
+| `SOCKS5_PROXY_IPV4` | Intercepted TCP and UDP to IPv4 destinations, including IPv4-mapped IPv6 addresses. `0` direct, `1` normal routing rules, `2` block with `WSAEAFNOSUPPORT`. Invalid values return `WSAEINVAL`. | `1` |
 | `SOCKS5_PROXY_IPV6` | Intercepted TCP and UDP to IPv6 destinations. `0` uses Winsock directly, `1` applies normal proxy and DNS rules, `2` rejects the operation immediately with `WSAEAFNOSUPPORT`. Other values fail initialization with `WSAEINVAL`. | `2` |
 | `SOCKS5_PROXY_DNS` | Set to `1` to apply normal proxy routing rules to intercepted TCP and UDP traffic on destination port 53. `0` selects direct delivery unless blocked by the address family, transport or LAN policy. | `0` |
 | `SOCKS5_PROXY_DNS_ADDRESS` | Optional resolver IP for proxied TCP and UDP port 53 when `SOCKS5_PROXY_DNS=1`. Enter a single IPv4 or IPv6 literal without brackets, port or zone. Invalid values return `WSAEINVAL` even when DNS proxying is disabled. | Unset |

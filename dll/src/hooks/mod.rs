@@ -216,8 +216,9 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
     {
         return Route::Direct;
     }
-    if addr.is_ipv6() && matches!(cfg.ipv6, Route::Block(_)) {
-        return cfg.ipv6;
+    let family = cfg.family_route(addr.ip());
+    if matches!(family, Route::Block(_)) {
+        return family;
     }
     let protocol = match kind {
         SOCK_STREAM => cfg.tcp,
@@ -231,20 +232,17 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
     if local && matches!(cfg.lan, Route::Block(_)) {
         return cfg.lan;
     }
-    if protocol == Route::Direct
-        || (addr.is_ipv6() && cfg.ipv6 == Route::Direct)
-        || (!cfg.proxy_dns && addr.port() == 53)
+    if protocol == Route::Direct || family == Route::Direct || (!cfg.proxy_dns && addr.port() == 53)
     {
         return Route::Direct;
     }
     // A configured resolver supersedes a LAN bypass for the original router.
     // Never send the replacement directly, even if it matches a bypass.
     if let Some(resolver) = cfg.dns_target(addr.port()) {
-        if resolver.is_ipv6() && cfg.ipv6 != Route::Proxy {
-            return match cfg.ipv6 {
-                Route::Block(error) => Route::Block(error),
-                _ => Route::Block(WSAEACCES),
-            };
+        match cfg.family_route(resolver.ip()) {
+            Route::Block(error) => return Route::Block(error),
+            Route::Direct => return Route::Block(WSAEACCES),
+            Route::Proxy => {}
         }
         if cfg.lan != Route::Proxy && is_lan(resolver.ip()) {
             return Route::Block(WSAEACCES);

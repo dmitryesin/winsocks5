@@ -401,6 +401,7 @@ mod installation_tests {
             proxy_dns: true,
             dns_address: None,
             ipv6: config::Route::Block(WSAEAFNOSUPPORT),
+            ipv4: config::Route::Proxy,
             tcp: config::Route::Proxy,
             udp: config::Route::Proxy,
             lan: config::Route::Proxy,

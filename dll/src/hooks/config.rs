@@ -34,15 +34,23 @@ pub(super) struct Config {
     pub(super) client: Socks5Client,
     pub(super) proxy_dns: bool,
     pub(super) dns_address: Option<SocketAddr>,
+    pub(super) ipv4: Route,
     pub(super) ipv6: Route,
     pub(super) tcp: Route,
     pub(super) udp: Route,
     pub(super) lan: Route,
 }
 
-type Environment = [Option<String>; 11];
+type Environment = [Option<String>; 12];
 
 impl Config {
+    pub(super) fn family_route(&self, ip: IpAddr) -> Route {
+        match ip.to_canonical() {
+            IpAddr::V4(_) => self.ipv4,
+            IpAddr::V6(_) => self.ipv6,
+        }
+    }
+
     pub(super) fn dns_target(&self, port: u16) -> Option<SocketAddr> {
         if self.proxy_dns && port == 53 {
             self.dns_address
@@ -65,6 +73,7 @@ impl Config {
             "SOCKS5_PROXY_UDP",
             "SOCKS5_PROXY_LAN",
             "SOCKS5_PROXY_DNS_ADDRESS",
+            "SOCKS5_PROXY_IPV4",
         ]) {
             *slot = match std::env::var(name) {
                 Ok(value) => Some(value),
@@ -89,6 +98,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         udp,
         lan,
         dns_address,
+        ipv4,
     ] = values;
     let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
@@ -126,6 +136,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         None | Some("0") => false,
         Some(_) => return Err(WSAEINVAL),
     };
+    let ipv4 = Route::parse(ipv4.as_deref().unwrap_or("1"), WSAEAFNOSUPPORT)?;
     let ipv6 = Route::parse(ipv6.as_deref().unwrap_or("2"), WSAEAFNOSUPPORT)?;
     let tcp = Route::parse(tcp.as_deref().unwrap_or("1"), WSAEACCES)?;
     let udp = Route::parse(udp.as_deref().unwrap_or("1"), WSAEACCES)?;
@@ -157,6 +168,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         client,
         proxy_dns,
         dns_address,
+        ipv4,
         ipv6,
         tcp,
         udp,
@@ -321,6 +333,62 @@ mod environment_tests {
     }
 
     #[test]
+    fn ipv4_routes_and_overrides() {
+        use Route::*;
+        let blocked = Block(WSAEAFNOSUPPORT);
+        for (value, expected) in [("0", Direct), ("1", Proxy), ("2", blocked)] {
+            let mut vars = Environment::default();
+            vars[0] = Some("192.0.2.1".into());
+            vars[11] = Some(value.into());
+            let cfg = parse_environment(vars.clone()).unwrap();
+            assert_eq!(
+                destination_route(&cfg, "224.0.0.1:53".parse().unwrap(), SOCK_DGRAM),
+                Direct
+            );
+            for kind in [SOCK_STREAM, SOCK_DGRAM] {
+                let mut cfg = parse_environment(vars.clone()).unwrap();
+                let route =
+                    |cfg: &Config, addr: &str| destination_route(cfg, addr.parse().unwrap(), kind);
+                assert_eq!(route(&cfg, "0.0.0.0:0"), Direct);
+                assert_eq!(route(&cfg, "127.0.0.1:53"), Direct);
+                assert_eq!(route(&cfg, "[::ffff:192.0.2.1]:12334"), Direct);
+                assert_eq!(route(&cfg, "192.0.2.1:443"), expected);
+                assert_eq!(route(&cfg, "[::ffff:192.0.2.2]:443"), expected);
+                for v6 in [Direct, Proxy, blocked] {
+                    cfg.ipv6 = v6;
+                    assert_eq!(route(&cfg, "[2001:db8::1]:443"), v6);
+                    assert_eq!(route(&cfg, "[::ffff:192.0.2.2]:443"), expected);
+                }
+                let bypass = if expected == blocked { blocked } else { Direct };
+                assert_eq!(route(&cfg, "192.0.2.2:53"), bypass);
+                cfg.proxy_dns = true;
+                cfg.lan = Direct;
+                assert_eq!(route(&cfg, "192.168.1.1:443"), bypass);
+                cfg.dns_address = Some("203.0.113.53:53".parse().unwrap());
+                assert_eq!(route(&cfg, "192.168.1.1:53"), expected);
+                cfg.ipv6 = Proxy;
+                let replacement = if expected == Direct {
+                    Block(WSAEACCES)
+                } else {
+                    expected
+                };
+                assert_eq!(route(&cfg, "[2001:db8::1]:53"), replacement);
+                for policy in [Direct, Block(WSAEACCES)] {
+                    let result = if expected == blocked { blocked } else { policy };
+                    cfg.lan = policy;
+                    assert_eq!(route(&cfg, "10.0.0.1:443"), result);
+                    cfg.tcp = policy;
+                    cfg.udp = policy;
+                    assert_eq!(route(&cfg, "192.0.2.1:443"), result);
+                    assert_eq!(route(&cfg, "[2001:db8::1]:443"), policy);
+                    cfg.tcp = Proxy;
+                    cfg.udp = Proxy;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ipv6_routing_and_dns_priority() {
         use Route::*;
         for (mode, expected) in [("0", Direct), ("1", Proxy), ("2", Block(WSAEAFNOSUPPORT))] {
@@ -412,6 +480,7 @@ mod environment_tests {
     fn environment_defaults_validation_and_timeout_units() {
         let cfg = parse_environment(Default::default()).unwrap();
         assert_eq!(cfg.ipv6, Route::Block(WSAEAFNOSUPPORT));
+        assert_eq!(cfg.ipv4, Route::Proxy);
         assert_eq!(cfg.lan, Route::Proxy);
         assert_eq!((cfg.tcp, cfg.udp), (Route::Proxy, Route::Proxy));
         assert_eq!(cfg.client.proxy(), "127.0.0.1:12334".parse().unwrap());
@@ -428,6 +497,7 @@ mod environment_tests {
                 Some("5".into()),
                 Some("user".into()),
                 Some("pass".into()),
+                None,
                 None,
                 None,
                 None,
@@ -499,6 +569,11 @@ mod environment_tests {
             (9, "-1"),
             (9, " 1"),
             (9, "true"),
+            (11, ""),
+            (11, "3"),
+            (11, "-1"),
+            (11, " 1"),
+            (11, "true"),
         ] {
             let mut input = values();
             input[index] = Some(bad.into());
