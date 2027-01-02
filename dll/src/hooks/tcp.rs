@@ -32,8 +32,13 @@ pub(super) fn connect_ex(
     sent: *mut u32,
     ov: *mut OVERLAPPED,
 ) -> i32 {
-    let Some(addr) = (unsafe { address(p, n) }).filter(|a| !direct(*a)) else {
-        return unsafe { CONNECT_EX.get().unwrap()(s, p, n, data, size, sent, ov) };
+    let addr = match proxy_target(unsafe { address(p, n) }, SOCK_STREAM) {
+        Ok(Some(addr)) => addr,
+        Ok(None) => return unsafe { CONNECT_EX.get().unwrap()(s, p, n, data, size, sent, ov) },
+        Err(e) => {
+            fail(e);
+            return 0;
+        }
     };
     if ov.is_null() || addr.port() == 0 || kind(s) != SOCK_STREAM {
         fail(WSAEINVAL);

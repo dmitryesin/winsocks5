@@ -52,7 +52,7 @@ fn check_tcp(mut client: TcpStream) {
     assert_eq!(&data, b"ping");
 }
 
-fn check_connect_ex(target: SocketAddr) {
+fn check_connect_ex(target: SocketAddr, blocked: bool) {
     let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
     tcp.set_only_v6(true).unwrap();
     tcp.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
@@ -93,6 +93,15 @@ fn check_connect_ex(target: SocketAddr) {
             ),
             0
         );
+        if blocked {
+            assert_eq!(WSAGetLastError(), WSAEAFNOSUPPORT);
+            assert_eq!(
+                WaitForSingleObject(ov.hEvent, 0),
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT
+            );
+            CloseHandle(ov.hEvent);
+            return;
+        }
         assert_eq!(WSAGetLastError(), WSA_IO_PENDING);
         assert_eq!(WaitForSingleObject(ov.hEvent, 4000), WAIT_OBJECT_0);
         assert_eq!(
@@ -110,14 +119,193 @@ fn check_connect_ex(target: SocketAddr) {
     check_tcp(tcp.into());
 }
 
+// Hooks and configuration are process-wide. Run each mode in a fresh process.
 #[test]
+fn ipv6_policy() {
+    for mode in ["default", "0", "1", "2"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "ipv6_child", "--nocapture"])
+            .env("WINSOCKS5_TEST_MODE", mode)
+            .status()
+            .unwrap();
+        assert!(status.success(), "IPv6 mode {mode}");
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn ipv6_child() {
+    let mode = std::env::var("WINSOCKS5_TEST_MODE").unwrap();
+    if mode == "1" {
+        return ipv6_proxy_and_ipv6_only_sockets();
+    }
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    common::configure(listener.local_addr().unwrap(), 1);
+    let (init, _, _) = exports::load();
+    let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let native_connect = || {
+        UdpSocket::bind("[::]:0")
+            .unwrap()
+            .connect(target)
+            .err()
+            .map(|e| e.raw_os_error())
+    };
+    let native = native_connect();
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_IPV6", "invalid");
+        assert_eq!(init(), WSAEINVAL);
+        if mode == "default" {
+            std::env::remove_var("SOCKS5_PROXY_IPV6");
+            std::env::remove_var("SOCKS5_PROXY_DNS");
+        } else {
+            std::env::set_var("SOCKS5_PROXY_IPV6", &mode);
+        }
+    }
+    assert_eq!(init(), 0);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", "1") };
+    assert_eq!(init(), WSAEALREADY);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", if mode == "0" { "0" } else { "2" }) };
+    assert_eq!(init(), 0);
+    if mode == "0" {
+        assert_eq!(native_connect(), native);
+    } else {
+        check_blocked(target);
+    }
+    if let Ok(ip) = std::env::var("WINSOCKS5_TEST_LOCAL_V6") {
+        check_local_delivery(&ip, mode == "0");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    check_mapped_destination(listener);
+}
+
+fn check_blocked(target: SocketAddr) {
+    let tcp = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    assert_eq!(
+        tcp.connect(&target.into()).unwrap_err().raw_os_error(),
+        Some(WSAEAFNOSUPPORT)
+    );
+    check_connect_ex(target, true);
+    let udp = UdpSocket::bind("[::]:0").unwrap();
+    let local = UdpSocket::bind("[::1]:0").unwrap();
+    local.set_read_timeout(Some(TIMEOUT)).unwrap();
+    udp.connect(local.local_addr().unwrap()).unwrap();
+    for addr in [target, "[2001:db8::1]:53".parse().unwrap()] {
+        assert_eq!(
+            udp.connect(addr).unwrap_err().raw_os_error(),
+            Some(WSAEAFNOSUPPORT)
+        );
+        assert_eq!(
+            udp.send_to(b"x", addr).unwrap_err().raw_os_error(),
+            Some(WSAEAFNOSUPPORT)
+        );
+        for export in [false, true] {
+            assert_eq!(
+                msg::send_msg(&udp, addr, b"x", export)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(WSAEAFNOSUPPORT)
+            );
+        }
+        let to = SockAddr::from(addr);
+        unsafe {
+            let s = udp.as_raw_socket() as SOCKET;
+            let buf = WSABUF {
+                len: 1,
+                buf: b"x".as_ptr().cast_mut(),
+            };
+            assert_eq!(
+                WSAConnect(
+                    s,
+                    to.as_ptr().cast(),
+                    to.len(),
+                    &buf,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEAFNOSUPPORT);
+            let mut ov = OVERLAPPED::default();
+            assert_eq!(
+                WSASendTo(
+                    s,
+                    &buf,
+                    1,
+                    ptr::null_mut(),
+                    0,
+                    to.as_ptr().cast(),
+                    to.len(),
+                    &mut ov,
+                    None
+                ),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEAFNOSUPPORT);
+        }
+    }
+    // A rejected reconnect must leave the previous peer intact.
+    udp.send(b"ok").unwrap();
+    let mut data = [0; 2];
+    assert_eq!(local.recv(&mut data).unwrap(), 2);
+    assert_eq!(&data, b"ok");
+}
+
+fn check_local_delivery(ip: &str, direct: bool) {
+    let sink = UdpSocket::bind(format!("[{ip}]:0")).unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let sender = UdpSocket::bind("[::]:0").unwrap();
+    let result = sender.send_to(b"test", sink.local_addr().unwrap());
+    if direct {
+        assert_eq!(result.unwrap(), 4);
+        sink.set_nonblocking(false).unwrap();
+        sink.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(sink.recv(&mut [0; 4]).unwrap(), 4);
+        let tcp = TcpListener::bind(format!("[{ip}]:0")).unwrap();
+        let _stream = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        tcp.accept().unwrap();
+    } else {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(WSAEAFNOSUPPORT));
+        assert_eq!(
+            sink.recv(&mut [0; 4]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+fn check_mapped_destination(listener: TcpListener) {
+    // An IPv4-mapped target still uses SOCKS5, even via an IPv6 proxy.
+    listener.set_nonblocking(false).unwrap();
+    let server = thread::spawn(move || {
+        tcp_echo(accept(&listener), &[5, 1, 0, 1, 192, 0, 2, 3, 1, 187]);
+    });
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+    socket.set_only_v6(false).unwrap();
+    socket
+        .connect(
+            &"[::ffff:192.0.2.3]:443"
+                .parse::<SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    check_tcp(socket.into());
+    server.join().unwrap();
+}
+
 fn ipv6_proxy_and_ipv6_only_sockets() {
     let listener = TcpListener::bind("[::1]:0").unwrap();
     let proxy = listener.local_addr().unwrap();
     let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
     let target_v4: SocketAddr = "192.0.2.3:443".parse().unwrap();
-    // This test binary has one test and installs hooks once per process.
     common::configure(proxy, 3);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", "1") };
     let (install, connect_via_proxy, _) = exports::load();
     assert_eq!(install(), 0);
 
@@ -164,7 +352,7 @@ fn ipv6_proxy_and_ipv6_only_sockets() {
     tcp.connect(&target.into()).unwrap();
     assert_eq!(tcp.peer_addr().unwrap().as_socket(), Some(target));
     check_tcp(tcp.into());
-    check_connect_ex(target);
+    check_connect_ex(target, false);
 
     let proxy = SockAddr::from(proxy);
     let v4 = SockAddr::from(target_v4);

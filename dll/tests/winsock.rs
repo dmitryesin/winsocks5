@@ -27,11 +27,14 @@ fn install(proxy: SocketAddr, install: extern "system" fn() -> i32) {
     common::configure(invalid_proxy, 3);
     assert_eq!(install(), WSAEINVAL);
     common::configure(proxy, 3);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", "1") };
     assert_eq!(install(), 0);
     assert_eq!(install(), 0);
     common::configure(proxy, 4);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", "1") };
     assert_eq!(install(), WSAEALREADY);
     common::configure(proxy, 3);
+    unsafe { std::env::set_var("SOCKS5_PROXY_IPV6", "1") };
 }
 
 fn proxy(listener: &TcpListener, cmd: u8, reply: u8) -> thread::JoinHandle<()> {

@@ -216,7 +216,9 @@ fn incoming<'a>(
                 return Err(WSAEAFNOSUPPORT);
             };
             (body, session.socket_family(s)?.transport_address(sender)?)
-        } else if peer.is_none() && (relay.is_none() || direct(source)) {
+        } else if peer.is_none()
+            && (relay.is_none() || destination_route(config(), source, SOCK_DGRAM) == Route::Direct)
+        {
             (packet, source)
         } else {
             return Ok(None);
@@ -643,7 +645,7 @@ fn translated(s: SOCKET, to: *const SOCKADDR, len: i32) -> Result<Option<(Socket
     let peer = if to.is_null() {
         io.peer
     } else {
-        unsafe { address(to, len) }.filter(|a| !direct(*a) && !is_multicast(*a))
+        proxy_target(unsafe { address(to, len) }, SOCK_DGRAM)?
     };
     Ok(peer.map(|peer| (io, peer)))
 }

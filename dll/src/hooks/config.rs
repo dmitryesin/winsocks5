@@ -11,15 +11,23 @@ use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::WSAEINVAL;
 use winsocks5_core::{Credentials, Socks5Client};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Direct,
+    Proxy,
+    Block,
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Config {
     pub(super) client: Socks5Client,
     pub(super) proxy_dns: bool,
+    pub(super) ipv6: Route,
 }
 
 impl Config {
     pub(super) fn from_environment() -> Result<Self> {
-        let mut values: [Option<String>; 6] = Default::default();
+        let mut values: [Option<String>; 7] = Default::default();
         for (slot, name) in values.iter_mut().zip([
             "SOCKS5_PROXY_ADDRESS",
             "SOCKS5_PROXY_PORT",
@@ -27,6 +35,7 @@ impl Config {
             "SOCKS5_PROXY_LOGIN",
             "SOCKS5_PROXY_PASSWORD",
             "SOCKS5_PROXY_DNS",
+            "SOCKS5_PROXY_IPV6",
         ]) {
             *slot = match std::env::var(name) {
                 Ok(value) => Some(value),
@@ -38,8 +47,8 @@ impl Config {
     }
 }
 
-fn parse_environment(values: [Option<String>; 6]) -> Result<Config> {
-    let [address, port, timeout, username, password, dns] = values;
+fn parse_environment(values: [Option<String>; 7]) -> Result<Config> {
+    let [address, port, timeout, username, password, dns, ipv6] = values;
     let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
         .as_deref()
@@ -76,21 +85,74 @@ fn parse_environment(values: [Option<String>; 6]) -> Result<Config> {
         None | Some("0") => false,
         Some(_) => return Err(WSAEINVAL),
     };
+    let ipv6 = match ipv6.as_deref() {
+        Some("0") => Route::Direct,
+        Some("1") => Route::Proxy,
+        None | Some("2") => Route::Block,
+        Some(_) => return Err(WSAEINVAL),
+    };
     if !valid_proxy(proxy) {
         return Err(WSAEINVAL);
     }
     let timeout = Duration::from_millis(u64::from(millis));
     let client = Socks5Client::new(proxy, timeout, credentials).map_err(|_| WSAEINVAL)?;
-    Ok(Config { client, proxy_dns })
+    Ok(Config {
+        client,
+        proxy_dns,
+        ipv6,
+    })
 }
 
 #[cfg(test)]
 mod environment_tests {
+    use super::super::destination_route;
     use super::*;
+    use windows_sys::Win32::Networking::WinSock::{SOCK_DGRAM, SOCK_STREAM};
+
+    #[test]
+    fn ipv6_routing_and_dns_priority() {
+        use Route::*;
+        for (mode, expected) in [("0", Direct), ("1", Proxy), ("2", Block)] {
+            let mut vars = [const { None }; 7];
+            vars[0] = Some("2001:db8::1".into());
+            vars[6] = Some(mode.into());
+            let mut cfg = parse_environment(vars).unwrap();
+            for dns in [false, true] {
+                cfg.proxy_dns = dns;
+                let check = |addr: &str, kind, route| {
+                    assert_eq!(
+                        destination_route(&cfg, addr.parse().unwrap(), kind),
+                        route,
+                        "mode {mode}, dns {dns}, address {addr}, kind {kind}"
+                    );
+                };
+                for kind in [SOCK_STREAM, SOCK_DGRAM] {
+                    check("[::1]:80", kind, Direct);
+                    check("[::]:0", kind, Direct);
+                    check("[2001:db8::1]:12334", kind, Direct);
+                    check("[2001:db8::1]:443", kind, expected);
+                    check(
+                        "[2001:db8::1]:53",
+                        kind,
+                        if !dns && expected == Proxy {
+                            Direct
+                        } else {
+                            expected
+                        },
+                    );
+                    check("[::ffff:192.0.2.1]:443", kind, Proxy);
+                    check("192.0.2.1:53", kind, if dns { Proxy } else { Direct });
+                }
+                check("[ff02::1]:5353", SOCK_DGRAM, Direct);
+                check("[ff02::1]:5353", SOCK_STREAM, expected);
+            }
+        }
+    }
 
     #[test]
     fn environment_defaults_validation_and_timeout_units() {
-        let cfg = parse_environment([None, None, None, None, None, None]).unwrap();
+        let cfg = parse_environment(Default::default()).unwrap();
+        assert_eq!(cfg.ipv6, Route::Block);
         assert_eq!(cfg.client.proxy(), "127.0.0.1:12334".parse().unwrap());
         assert_eq!(cfg.client.timeout(), Duration::from_secs(30));
         assert!(
@@ -105,6 +167,7 @@ mod environment_tests {
                 Some("5".into()),
                 Some("user".into()),
                 Some("pass".into()),
+                None,
                 None,
             ]
         };
@@ -155,6 +218,11 @@ mod environment_tests {
             (5, "2"),
             (5, "true"),
             (5, ""),
+            (6, ""),
+            (6, "3"),
+            (6, "-1"),
+            (6, " 1"),
+            (6, "true"),
         ] {
             let mut input = values();
             input[index] = Some(bad.into());

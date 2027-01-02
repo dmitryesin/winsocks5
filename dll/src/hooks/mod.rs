@@ -34,6 +34,7 @@ mod ready;
 mod tcp;
 mod udp;
 
+use config::Route;
 use install::config;
 pub(crate) use install::initialize;
 
@@ -198,13 +199,31 @@ fn put_address(addr: SocketAddr, out: *mut SOCKADDR, len: *mut i32) -> Result<()
     }
     Ok(())
 }
-fn direct(addr: SocketAddr) -> bool {
+fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route {
     let addr = canonical_address(addr);
-    let cfg = config();
-    addr.ip().is_loopback()
+    if addr.ip().is_loopback()
         || addr.ip().is_unspecified()
         || addr == cfg.client.proxy()
-        || (!cfg.proxy_dns && addr.port() == 53)
+        || (kind == SOCK_DGRAM && udp::is_multicast(addr))
+    {
+        return Route::Direct;
+    }
+    if addr.is_ipv6() && cfg.ipv6 != Route::Proxy {
+        return cfg.ipv6;
+    }
+    if !cfg.proxy_dns && addr.port() == 53 {
+        return Route::Direct;
+    }
+    Route::Proxy
+}
+
+fn proxy_target(addr: Option<SocketAddr>, kind: i32) -> Result<Option<SocketAddr>> {
+    let Some(addr) = addr else { return Ok(None) };
+    match destination_route(config(), addr, kind) {
+        Route::Direct => Ok(None),
+        Route::Proxy => Ok(Some(addr)),
+        Route::Block => Err(WSAEAFNOSUPPORT),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -313,13 +332,16 @@ fn peer(s: SOCKET, out: *mut SOCKADDR, len: *mut i32) -> i32 {
     }
 }
 
-fn connection_target(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> Option<(SocketAddr, i32)> {
-    let addr = unsafe { address(ptr, len) }.filter(|a| !direct(*a))?;
+fn connection_target(
+    s: SOCKET,
+    ptr: *const SOCKADDR,
+    len: i32,
+) -> Result<Option<(SocketAddr, i32)>> {
     let kind = kind(s);
-    if kind == SOCK_DGRAM && udp::is_multicast(addr) {
-        return None;
+    if !matches!(kind, SOCK_STREAM | SOCK_DGRAM) {
+        return Ok(None);
     }
-    Some((addr, kind))
+    Ok(proxy_target(unsafe { address(ptr, len) }, kind)?.map(|addr| (addr, kind)))
 }
 
 fn finish_direct_connect(s: SOCKET, rc: i32) -> i32 {
@@ -337,8 +359,10 @@ fn route(s: SOCKET, ptr: *const SOCKADDR, len: i32) -> i32 {
     if matches!(phase(s), Phase::Pending) {
         return fail(WSAEALREADY);
     }
-    let Some((addr, kind)) = connection_target(s, ptr, len) else {
-        return finish_direct_connect(s, unsafe { connect(s, ptr, len) });
+    let (addr, kind) = match connection_target(s, ptr, len) {
+        Ok(Some(target)) => target,
+        Ok(None) => return finish_direct_connect(s, unsafe { connect(s, ptr, len) }),
+        Err(e) => return fail(e),
     };
     if addr.port() == 0 {
         return fail(WSAEINVAL);
@@ -360,10 +384,11 @@ fn wsa_connect(
     d: *const QOS,
 ) -> i32 {
     if !a.is_null() || !b.is_null() || !c.is_null() || !d.is_null() {
-        if connection_target(s, p, n).is_none() {
-            return finish_direct_connect(s, unsafe { WSAConnect(s, p, n, a, b, c, d) });
-        }
-        return fail(WSAEOPNOTSUPP);
+        return match connection_target(s, p, n) {
+            Ok(None) => finish_direct_connect(s, unsafe { WSAConnect(s, p, n, a, b, c, d) }),
+            Ok(Some(_)) => fail(WSAEOPNOTSUPP),
+            Err(e) => fail(e),
+        };
     }
     route(s, p, n)
 }
