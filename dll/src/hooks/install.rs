@@ -399,6 +399,7 @@ mod installation_tests {
         let cfg = Config {
             client: winsocks5_core::Socks5Client::new(proxy, timeout, None).unwrap(),
             proxy_dns: true,
+            dns_address: None,
             ipv6: config::Route::Block(WSAEAFNOSUPPORT),
             tcp: config::Route::Proxy,
             udp: config::Route::Proxy,

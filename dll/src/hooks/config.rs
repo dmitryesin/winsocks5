@@ -6,7 +6,7 @@
 
 use super::Result;
 use crate::address::{canonical_address, valid_proxy};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEAFNOSUPPORT, WSAEINVAL};
 use winsocks5_core::{Credentials, Socks5Client};
@@ -33,15 +33,24 @@ impl Route {
 pub(super) struct Config {
     pub(super) client: Socks5Client,
     pub(super) proxy_dns: bool,
+    pub(super) dns_address: Option<SocketAddr>,
     pub(super) ipv6: Route,
     pub(super) tcp: Route,
     pub(super) udp: Route,
     pub(super) lan: Route,
 }
 
-type Environment = [Option<String>; 10];
+type Environment = [Option<String>; 11];
 
 impl Config {
+    pub(super) fn dns_target(&self, port: u16) -> Option<SocketAddr> {
+        if self.proxy_dns && port == 53 {
+            self.dns_address
+        } else {
+            None
+        }
+    }
+
     pub(super) fn from_environment() -> Result<Self> {
         let mut values = Environment::default();
         for (slot, name) in values.iter_mut().zip([
@@ -55,6 +64,7 @@ impl Config {
             "SOCKS5_PROXY_TCP",
             "SOCKS5_PROXY_UDP",
             "SOCKS5_PROXY_LAN",
+            "SOCKS5_PROXY_DNS_ADDRESS",
         ]) {
             *slot = match std::env::var(name) {
                 Ok(value) => Some(value),
@@ -78,6 +88,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         tcp,
         udp,
         lan,
+        dns_address,
     ] = values;
     let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
@@ -119,6 +130,24 @@ fn parse_environment(values: Environment) -> Result<Config> {
     let tcp = Route::parse(tcp.as_deref().unwrap_or("1"), WSAEACCES)?;
     let udp = Route::parse(udp.as_deref().unwrap_or("1"), WSAEACCES)?;
     let lan = Route::parse(lan.as_deref().unwrap_or("1"), WSAEACCES)?;
+    let dns_address = dns_address
+        .map(|value| {
+            let ip = value
+                .parse::<IpAddr>()
+                .map_err(|_| WSAEINVAL)?
+                .to_canonical();
+            let resolver = SocketAddr::new(ip, 53);
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip == Ipv4Addr::BROADCAST
+                || resolver == proxy
+            {
+                return Err(WSAEINVAL);
+            }
+            Ok(resolver)
+        })
+        .transpose()?;
     if !valid_proxy(proxy) {
         return Err(WSAEINVAL);
     }
@@ -127,6 +156,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
     Ok(Config {
         client,
         proxy_dns,
+        dns_address,
         ipv6,
         tcp,
         udp,
@@ -139,6 +169,75 @@ mod environment_tests {
     use super::super::destination_route;
     use super::*;
     use windows_sys::Win32::Networking::WinSock::{SOCK_DGRAM, SOCK_STREAM};
+
+    #[test]
+    fn dns_address_validation_and_routing() {
+        use Route::*;
+        let parse = |value: &str| {
+            let mut vars = Environment::default();
+            vars[0] = Some("192.0.2.1".into());
+            vars[1] = Some("53".into());
+            vars[10] = Some(value.into());
+            parse_environment(vars)
+        };
+        for value in [
+            "",
+            "resolver.test",
+            "1.1.1.1:53",
+            "0.0.0.0",
+            "127.0.0.1",
+            "::",
+            "::1",
+            "[2001:db8::1]",
+            "fe80::1%12",
+            "ff02::1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "::ffff:192.0.2.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(matches!(parse(value), Err(WSAEINVAL)), "{value}");
+        }
+        for kind in [SOCK_STREAM, SOCK_DGRAM] {
+            let route =
+                |cfg: &Config, addr: &str| destination_route(cfg, addr.parse().unwrap(), kind);
+            let mut cfg = parse("::ffff:1.1.1.1").unwrap();
+            let router = "192.168.1.1:53";
+            let public = "192.0.2.2:53";
+            assert_eq!(cfg.dns_target(53), None);
+            assert_eq!(route(&cfg, public), Direct);
+            cfg.proxy_dns = true;
+            cfg.lan = Direct;
+            assert_eq!(cfg.dns_target(53), Some("1.1.1.1:53".parse().unwrap()));
+            assert_eq!(route(&cfg, router), Proxy);
+            assert_eq!(route(&cfg, "127.0.0.1:53"), Direct);
+            assert_eq!(route(&cfg, "192.0.2.1:53"), Direct);
+            for port in [443, 853] {
+                assert_eq!(cfg.dns_target(port), None);
+                assert_eq!(route(&cfg, &format!("192.168.1.1:{port}")), Direct);
+            }
+            cfg.lan = Block(WSAEACCES);
+            assert_eq!(route(&cfg, router), Block(WSAEACCES));
+            cfg.dns_address = Some(router.parse().unwrap());
+            for policy in [Direct, Block(WSAEACCES)] {
+                cfg.lan = policy;
+                assert_eq!(route(&cfg, public), Block(WSAEACCES));
+            }
+            cfg.dns_address = parse("2001:db8::1").unwrap().dns_address;
+            assert_eq!(route(&cfg, public), Block(WSAEAFNOSUPPORT));
+            cfg.ipv6 = Direct;
+            assert_eq!(route(&cfg, public), Block(WSAEACCES));
+            cfg.ipv6 = Proxy;
+            assert_eq!(route(&cfg, public), Proxy);
+            cfg.tcp = Direct;
+            cfg.udp = Direct;
+            assert_eq!(route(&cfg, public), Direct);
+            cfg.tcp = Block(WSAEACCES);
+            cfg.udp = Block(WSAEACCES);
+            assert_eq!(route(&cfg, public), Block(WSAEACCES));
+        }
+    }
 
     #[test]
     fn lan_ranges_and_neighbors() {
@@ -329,6 +428,7 @@ mod environment_tests {
                 Some("5".into()),
                 Some("user".into()),
                 Some("pass".into()),
+                None,
                 None,
                 None,
                 None,

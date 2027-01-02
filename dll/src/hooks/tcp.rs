@@ -203,7 +203,11 @@ impl Connection {
                     if self.stream.peer_addr()? != self.proxy {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
-                    let target = Address::Ip(canonical_address(self.destination));
+                    let target = Address::Ip(
+                        config()
+                            .dns_target(self.destination.port())
+                            .unwrap_or_else(|| canonical_address(self.destination)),
+                    );
                     self.stage = Stage::Negotiating(config().client.connect_handshake(target)?);
                 }
                 Stage::Negotiating(handshake) => match handshake.advance(&mut &self.stream)? {

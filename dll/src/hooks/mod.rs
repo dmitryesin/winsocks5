@@ -227,14 +227,29 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
     if matches!(protocol, Route::Block(_)) {
         return protocol;
     }
-    // Both LAN overrides take precedence over configurable direct routes.
-    if cfg.lan != Route::Proxy && is_lan(addr.ip()) {
+    let local = cfg.lan != Route::Proxy && is_lan(addr.ip());
+    if local && matches!(cfg.lan, Route::Block(_)) {
         return cfg.lan;
     }
     if protocol == Route::Direct
         || (addr.is_ipv6() && cfg.ipv6 == Route::Direct)
         || (!cfg.proxy_dns && addr.port() == 53)
     {
+        return Route::Direct;
+    }
+    // A configured resolver supersedes a LAN bypass for the original router.
+    // Never send the replacement directly, even if it matches a bypass.
+    if let Some(resolver) = cfg.dns_target(addr.port()) {
+        if resolver.is_ipv6() && cfg.ipv6 != Route::Proxy {
+            return match cfg.ipv6 {
+                Route::Block(error) => Route::Block(error),
+                _ => Route::Block(WSAEACCES),
+            };
+        }
+        if cfg.lan != Route::Proxy && is_lan(resolver.ip()) {
+            return Route::Block(WSAEACCES);
+        }
+    } else if local {
         return Route::Direct;
     }
     Route::Proxy

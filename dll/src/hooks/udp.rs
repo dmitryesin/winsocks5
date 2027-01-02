@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use winsocks5_core::{decode_udp, encode_udp_header, udp_packet_len};
 
 mod association;
+mod dns;
 mod queue;
 mod resolve;
 
@@ -23,6 +24,7 @@ pub(super) struct Session {
     sends: Arc<Queue>,
     reads: Arc<Queue>,
     receive: Mutex<DatagramQueue>,
+    dns: OnceLock<Mutex<dns::Queries>>,
 }
 impl Session {
     pub(super) fn cancel_queued(&self) {
@@ -170,7 +172,7 @@ impl DatagramQueue {
         with_receive_buffer(|packet| {
             for _ in 0..MAX_QUEUED_PACKETS {
                 match native_datagram(s, packet, 0).and_then(|(count, source)| {
-                    incoming(s, session, self.peer, source, &packet[..count])
+                    incoming(s, session, self.peer, source, &mut packet[..count])
                 }) {
                     Ok(Some((body, source))) => {
                         // A consuming receive with an empty queue can copy the packet in place.
@@ -207,7 +209,7 @@ fn incoming<'a>(
     session: &Session,
     peer: Option<SocketAddr>,
     source: SocketAddr,
-    packet: &'a [u8],
+    packet: &'a mut [u8],
 ) -> Result<Option<(&'a [u8], SocketAddr)>> {
     let relay = session.relay();
     let datagram =
@@ -215,11 +217,27 @@ fn incoming<'a>(
             let (body, Address::Ip(sender)) = decode_udp(packet).map_err(|_| WSAEINVAL)? else {
                 return Err(WSAEAFNOSUPPORT);
             };
-            (body, session.socket_family(s)?.transport_address(sender)?)
+            let offset = packet.len() - body.len();
+            let body = &mut packet[offset..];
+            if let Some(resolver) = config().dns_target(sender.port()) {
+                if canonical_address(sender) != resolver {
+                    return Ok(None);
+                }
+                let Some(original) = session
+                    .dns
+                    .get()
+                    .and_then(|queries| queries.lock().unwrap().restore(body))
+                else {
+                    return Ok(None);
+                };
+                (&*body, original)
+            } else {
+                (&*body, session.socket_family(s)?.transport_address(sender)?)
+            }
         } else if peer.is_none()
             && (relay.is_none() || destination_route(config(), source, SOCK_DGRAM) == Route::Direct)
         {
-            (packet, source)
+            (&*packet, source)
         } else {
             return Ok(None);
         };
@@ -369,7 +387,10 @@ pub(super) fn is_multicast(addr: SocketAddr) -> bool {
 
 pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
     SocketFamily::of(s)?.check_destination(addr)?;
-    udp_packet_len(&Address::Ip(canonical_address(addr)), 0).map_err(|_| WSAEINVAL)?;
+    let target = config()
+        .dns_target(addr.port())
+        .unwrap_or_else(|| canonical_address(addr));
+    udp_packet_len(&Address::Ip(target), 0).map_err(|_| WSAEINVAL)?;
     let mut endpoint = SOCKADDR_STORAGE::default();
     let raw = (&mut endpoint as *mut SOCKADDR_STORAGE).cast();
     let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
@@ -400,11 +421,16 @@ pub(super) fn connect_peer(s: SOCKET, addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+struct Outgoing {
+    bytes: Vec<u8>,
+    dns: Option<(SocketAddr, usize)>,
+}
+
 fn transmit(
     s: SOCKET,
     session: &Arc<Session>,
     nonblocking: bool,
-    packet: &[u8],
+    packet: &mut Outgoing,
     family: SocketFamily,
     flags: u32,
     op: Option<&Operation>,
@@ -431,6 +457,17 @@ fn transmit(
     if association::cancelled(session, op) {
         return Err(WSA_OPERATION_ABORTED);
     }
+    let binding = if let Some((original, offset)) = packet.dns {
+        let queries = session.dns.get_or_init(Default::default);
+        let wire = queries
+            .lock()
+            .unwrap()
+            .reserve(original, &mut packet.bytes[offset..])?;
+        Some((queries, wire))
+    } else {
+        None
+    };
+    let packet = &packet.bytes;
     let sent = unsafe {
         sendto(
             s,
@@ -441,13 +478,14 @@ fn transmit(
             relay.len(),
         )
     };
-    if sent < 0 {
-        Err(last())
-    } else if sent as usize != packet.len() {
-        Err(WSAEMSGSIZE)
-    } else {
-        Ok(())
+    if sent as usize != packet.len() {
+        let error = if sent < 0 { last() } else { WSAEMSGSIZE };
+        if let Some((queries, wire)) = binding {
+            queries.lock().unwrap().cancel(wire);
+        }
+        return Err(error);
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -571,7 +609,11 @@ fn submit_send(
         }
         count = count.saturating_add(buffer.len as usize);
     }
-    let destination = Address::Ip(canonical_address(peer));
+    let resolver = config().dns_target(peer.port());
+    if resolver.is_some() && count < 2 {
+        return Err(WSAEINVAL);
+    }
+    let destination = Address::Ip(resolver.unwrap_or_else(|| canonical_address(peer)));
     // The core reports both invalid addresses and oversized packets as InvalidInput.
     // Retry with an empty body only on error to distinguish them for Winsock.
     let packet_error = |_| {
@@ -581,8 +623,9 @@ fn submit_send(
             WSAEMSGSIZE
         }
     };
-    let prepare_packet = || -> Result<Vec<u8>> {
+    let prepare_packet = || -> Result<Outgoing> {
         let mut packet = encode_udp_header(&destination, count).map_err(packet_error)?;
+        let dns = resolver.map(|_| (peer, packet.len()));
         for buffer in buffers {
             if buffer.len != 0 {
                 packet.extend_from_slice(unsafe {
@@ -590,16 +633,16 @@ fn submit_send(
                 });
             }
         }
-        Ok(packet)
+        Ok(Outgoing { bytes: packet, dns })
     };
     if call.ov.is_null() {
-        let packet = prepare_packet()?;
+        let mut packet = prepare_packet()?;
         let datagram = io.into_datagram(s)?;
         transmit(
             s,
             &datagram.session,
             datagram.nonblocking,
-            &packet,
+            &mut packet,
             family,
             flags,
             None,
@@ -612,7 +655,7 @@ fn submit_send(
         udp_packet_len(&destination, count).map_err(packet_error)?,
         Direction::Send,
         |session| Ok((session, prepare_packet()?)),
-        move |socket, op, (session, packet), reservation| {
+        move |socket, op, (session, mut packet), reservation| {
             Box::new(move || {
                 let result = if op.cancelled.load(Ordering::Acquire) {
                     Err(WSA_OPERATION_ABORTED)
@@ -621,7 +664,7 @@ fn submit_send(
                         socket.as_raw_socket() as _,
                         &session,
                         false,
-                        &packet,
+                        &mut packet,
                         family,
                         flags,
                         Some(&op),
@@ -801,7 +844,7 @@ impl Receive {
                 if native_readable(s, 0)? {
                     let result = with_receive_buffer(|packet| {
                         let (count, source) = native_datagram(s, packet, MSG_PEEK)?;
-                        incoming(s, &session, None, source, &packet[..count])?
+                        incoming(s, &session, None, source, &mut packet[..count])?
                             .map(|(body, source)| self.copy(body, source, 0))
                             .transpose()
                     })?;
