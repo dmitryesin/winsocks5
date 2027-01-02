@@ -123,7 +123,8 @@ A return value of `0` indicates success; otherwise the function returns a Winsoc
 | `SOCKS5_PROXY_TCP` | Intercepted TCP connections, including `ConnectEx`. `0` direct, `1` normal proxy rules, `2` block with `WSAEACCES`. | `1` |
 | `SOCKS5_PROXY_UDP` | Intercepted UDP connections and datagrams. `0` direct, `1` normal proxy rules, `2` block with `WSAEACCES`. | `1` |
 | `SOCKS5_PROXY_IPV6` | Intercepted TCP and UDP to IPv6 destinations. `0` uses Winsock directly, `1` applies normal proxy and DNS rules, `2` rejects the operation immediately with `WSAEAFNOSUPPORT`. Other values fail initialization with `WSAEINVAL`. | `2` |
-| `SOCKS5_PROXY_DNS` | Set to `1` to apply normal proxy routing rules to intercepted TCP and UDP traffic on destination port 53. `0` selects direct delivery unless blocked by the address family or transport policy. | `0` |
+| `SOCKS5_PROXY_DNS` | Set to `1` to apply normal proxy routing rules to intercepted TCP and UDP traffic on destination port 53. `0` selects direct delivery unless blocked by the address family, transport or LAN policy. | `0` |
+| `SOCKS5_PROXY_LAN` | Private and link-local destinations. `0` direct, `1` normal routing rules, `2` block with `WSAEACCES`. Other values fail initialization with `WSAEINVAL`. | `1` |
 
 Set both login and password to enable authentication; each must contain 1–255 UTF-8 bytes. If both are unset or empty, authentication is disabled. Credentials remain in the process memory for its lifetime.
 

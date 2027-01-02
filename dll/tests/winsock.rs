@@ -1976,7 +1976,140 @@ fn transport_policy_child() {
 }
 
 #[test]
+#[ignore = "one process per LAN configuration"]
+fn lan_policy_child() {
+    let mode = std::env::var("WINSOCKS5_TEST_LAN").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    common::configure(listener.local_addr().unwrap(), 3);
+    let (init, _, _) = exports::load();
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_IPV6", "1");
+        std::env::set_var("SOCKS5_PROXY_LAN", "invalid");
+        assert_eq!(init(), WSAEINVAL);
+        std::env::set_var("SOCKS5_PROXY_LAN", &mode);
+        assert_eq!(init(), 0);
+        std::env::remove_var("SOCKS5_PROXY_LAN");
+        assert_eq!(init(), if mode == "1" { 0 } else { WSAEALREADY });
+    }
+
+    let local_v4 = std::env::var("WINSOCKS5_TEST_LOCAL_V4")
+        .ok()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(|ip| ip.is_private() || ip.is_link_local());
+    if mode != "1" {
+        if let Some(ip) = local_v4 {
+            check_lan_delivery(SocketAddr::from((ip, 0)), mode == "0");
+        }
+        if let Ok(ip) = std::env::var("WINSOCKS5_TEST_LOCAL_V6") {
+            let addr: SocketAddr = format!("[{ip}]:0").parse().unwrap();
+            if let std::net::IpAddr::V6(v6) = addr.ip()
+                && (v6.is_unique_local() || v6.is_unicast_link_local())
+            {
+                check_lan_delivery(addr, mode == "0");
+            }
+        }
+        if mode == "2" {
+            let addr: SocketAddr = "10.0.0.1:53".parse().unwrap();
+            assert_eq!(
+                tcp_socket()
+                    .connect(&addr.into())
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(WSAEACCES)
+            );
+            let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+            assert_eq!(
+                udp.connect(addr).unwrap_err().raw_os_error(),
+                Some(WSAEACCES)
+            );
+            assert_eq!(
+                msg::send_msg(&udp, addr, b"x", false)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(WSAEACCES)
+            );
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false).unwrap();
+    }
+
+    // Interleave private and public destinations on an active UDP association.
+    let relay = udp_echo_proxy(&listener);
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    sock.set_read_timeout(Some(TIME)).unwrap();
+    let echo = |target| {
+        sock.send_to(b"echo", target).unwrap();
+        msg::check_reply(&sock, target, b"echo");
+    };
+    echo(TARGET);
+    match mode.as_str() {
+        "0" => {
+            if let Some(ip) = local_v4 {
+                let sink = UdpSocket::bind((ip, 0)).unwrap();
+                sink.set_read_timeout(Some(TIME)).unwrap();
+                let addr = sink.local_addr().unwrap();
+                sock.send_to(b"L", addr).unwrap();
+                let (_, peer) = sink.recv_from(&mut [0]).unwrap();
+                sink.send_to(b"reply", peer).unwrap();
+                msg::check_reply(&sock, addr, b"reply");
+            }
+        }
+        "1" => echo("192.168.1.1:443".parse().unwrap()),
+        "2" => assert_eq!(
+            sock.send_to(b"x", "172.16.0.1:443")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(WSAEACCES)
+        ),
+        _ => unreachable!(),
+    }
+    echo(TARGET);
+    drop(sock);
+    relay.join().unwrap();
+}
+
+fn check_lan_delivery(addr: SocketAddr, direct: bool) {
+    let listener = TcpListener::bind(addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let sink = UdpSocket::bind(addr).unwrap();
+    let sender = UdpSocket::bind(addr).unwrap();
+    let tcp = TcpStream::connect(listener.local_addr().unwrap());
+    let udp = sender.send_to(b"L", sink.local_addr().unwrap());
+    if direct {
+        let _stream = tcp.unwrap();
+        listener.accept().unwrap();
+        assert_eq!(udp.unwrap(), 1);
+        sink.set_read_timeout(Some(TIME)).unwrap();
+        assert_eq!(sink.recv(&mut [0]).unwrap(), 1);
+    } else {
+        assert_eq!(tcp.unwrap_err().raw_os_error(), Some(WSAEACCES));
+        assert_eq!(udp.unwrap_err().raw_os_error(), Some(WSAEACCES));
+        sink.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            sink.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 fn winsock_end_to_end() {
+    for mode in ["0", "1", "2"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "lan_policy_child", "--nocapture"])
+            .env("WINSOCKS5_TEST_LAN", mode)
+            .status()
+            .unwrap();
+        assert!(status.success(), "LAN mode {mode}");
+    }
     for modes in ["00", "01", "02", "10", "11", "12", "20", "21", "22"] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

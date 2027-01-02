@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     io,
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::windows::io::{AsRawSocket, BorrowedSocket},
     ptr::{self, null_mut},
     sync::{
@@ -199,6 +199,14 @@ fn put_address(addr: SocketAddr, out: *mut SOCKADDR, len: *mut i32) -> Result<()
     }
     Ok(())
 }
+
+fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
 fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route {
     let addr = canonical_address(addr);
     if addr.ip().is_loopback()
@@ -216,10 +224,17 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
         SOCK_DGRAM => cfg.udp,
         _ => return Route::Direct,
     };
-    if protocol != Route::Proxy {
+    if matches!(protocol, Route::Block(_)) {
         return protocol;
     }
-    if (addr.is_ipv6() && cfg.ipv6 == Route::Direct) || (!cfg.proxy_dns && addr.port() == 53) {
+    // Both LAN overrides take precedence over configurable direct routes.
+    if cfg.lan != Route::Proxy && is_lan(addr.ip()) {
+        return cfg.lan;
+    }
+    if protocol == Route::Direct
+        || (addr.is_ipv6() && cfg.ipv6 == Route::Direct)
+        || (!cfg.proxy_dns && addr.port() == 53)
+    {
         return Route::Direct;
     }
     Route::Proxy

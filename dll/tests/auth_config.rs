@@ -67,6 +67,7 @@ fn authenticated_tcp_udp_and_rejection() {
         .env("SOCKS5_PROXY_DNS", "1")
         .env_remove("SOCKS5_PROXY_TCP")
         .env_remove("SOCKS5_PROXY_UDP")
+        .env_remove("SOCKS5_PROXY_LAN")
         .env("SOCKS5_PROXY_LOGIN", "user")
         .env("SOCKS5_PROXY_PASSWORD", "pass");
         if reject {

@@ -402,6 +402,7 @@ mod installation_tests {
             ipv6: config::Route::Block(WSAEAFNOSUPPORT),
             tcp: config::Route::Proxy,
             udp: config::Route::Proxy,
+            lan: config::Route::Proxy,
         };
         let enabled = connect as *mut c_void;
         let queued = WSAConnect as *mut c_void;
