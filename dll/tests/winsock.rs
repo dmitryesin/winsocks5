@@ -1,5 +1,7 @@
 mod common;
 mod exports;
+#[path = "common/msg.rs"]
+mod msg;
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::{
     io::{Read, Write},
@@ -1849,7 +1851,145 @@ fn udp_control_disconnect(l: &TcpListener) {
 }
 
 #[test]
+#[ignore = "one process per TCP/UDP configuration"]
+fn transport_policy_child() {
+    let modes = std::env::var("WINSOCKS5_TEST_PROTOCOLS").unwrap();
+    let (tcp_mode, udp_mode) = modes.split_at(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    common::configure(listener.local_addr().unwrap(), 3);
+    let (init, _, _) = exports::load();
+    let settings = [
+        ("SOCKS5_PROXY_TCP", tcp_mode),
+        ("SOCKS5_PROXY_UDP", udp_mode),
+    ];
+    for (name, value) in settings {
+        unsafe { std::env::set_var(name, "invalid") };
+        assert_eq!(init(), WSAEINVAL);
+        unsafe { std::env::set_var(name, value) };
+    }
+    assert_eq!(init(), 0);
+    for (name, value) in settings {
+        unsafe { std::env::set_var(name, if value == "0" { "1" } else { "0" }) };
+        assert_eq!(init(), WSAEALREADY);
+        unsafe { std::env::set_var(name, value) };
+        assert_eq!(init(), 0);
+    }
+    let local = std::env::var("WINSOCKS5_TEST_LOCAL_V4")
+        .ok()
+        .map(|ip| ip.parse::<Ipv4Addr>().unwrap());
+    match tcp_mode {
+        "0" => {
+            if let Some(ip) = local {
+                let sink = TcpListener::bind((ip, 0)).unwrap();
+                let _stream = TcpStream::connect(sink.local_addr().unwrap()).unwrap();
+                sink.set_nonblocking(true).unwrap();
+                sink.accept().unwrap();
+            }
+        }
+        "1" => {
+            let server = proxy(&listener, 1, 0);
+            let sock = tcp_socket();
+            sock.connect(&TARGET.into()).unwrap();
+            exchange(sock, false);
+            server.join().unwrap();
+        }
+        "2" => {
+            let sock = tcp_socket();
+            sock.set_nonblocking(true).unwrap();
+            assert_eq!(
+                sock.connect(&TARGET.into()).unwrap_err().raw_os_error(),
+                Some(WSAEACCES)
+            );
+            sock.bind(&SocketAddr::from(([0; 4], 0)).into()).unwrap();
+            let addr = SockAddr::from(TARGET);
+            let raw = sock.as_raw_socket() as SOCKET;
+            let mut ov = OVERLAPPED::default();
+            unsafe {
+                assert_eq!(
+                    connect_ex_fn(raw).unwrap()(
+                        raw,
+                        addr.as_ptr().cast(),
+                        addr.len(),
+                        null(),
+                        0,
+                        null_mut(),
+                        &mut ov
+                    ),
+                    0
+                );
+                assert_eq!(WSAGetLastError(), WSAEACCES);
+            }
+        }
+        _ => unreachable!(),
+    }
+    match udp_mode {
+        "0" => {
+            if let Some(ip) = local {
+                let sink = UdpSocket::bind((ip, 0)).unwrap();
+                sink.set_read_timeout(Some(TIME)).unwrap();
+                let target = sink.local_addr().unwrap();
+                let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+                sock.set_read_timeout(Some(TIME)).unwrap();
+                assert_eq!(msg::send_msg(&sock, target, b"a", false).unwrap(), 1);
+                let mut buf = [0];
+                let (n, peer) = sink.recv_from(&mut buf).unwrap();
+                assert_eq!((n, buf), (1, *b"a"));
+                sink.send_to(b"r", peer).unwrap();
+                msg::check_reply(&sock, target, b"r");
+                sock.connect(target).unwrap();
+                sock.send(b"b").unwrap();
+                assert_eq!(sink.recv(&mut buf).unwrap(), 1);
+                assert_eq!(buf, *b"b");
+            }
+        }
+        "1" => {
+            udp(&listener, true, false);
+            udp(&listener, false, false);
+        }
+        "2" => {
+            let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+            assert_eq!(
+                sock.connect(TARGET).unwrap_err().raw_os_error(),
+                Some(WSAEACCES)
+            );
+            assert_eq!(
+                sock.send_to(b"x", TARGET).unwrap_err().raw_os_error(),
+                Some(WSAEACCES)
+            );
+            for export in [false, true] {
+                assert_eq!(
+                    msg::send_msg(&sock, TARGET, b"x", export)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(WSAEACCES)
+                );
+            }
+            udp_loopback_direct();
+        }
+        _ => unreachable!(),
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn winsock_end_to_end() {
+    for modes in ["00", "01", "02", "10", "11", "12", "20", "21", "22"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "transport_policy_child",
+                "--nocapture",
+            ])
+            .env("WINSOCKS5_TEST_PROTOCOLS", modes)
+            .status()
+            .unwrap();
+        assert!(status.success(), "TCP/UDP modes {modes}");
+    }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     native_udp_available_bytes();
     let (init, _, connect_ipv4) = exports::load();

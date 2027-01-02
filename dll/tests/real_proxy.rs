@@ -35,13 +35,42 @@ fn proxy_echo_helper() {
         assert_eq!(&buf, b"ping");
         client.write_all(b"pong").unwrap();
     });
-    for _ in 0..3 {
+    for _ in 0..4 {
         let mut buf = [0; 32];
         let (n, peer) = udp.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ping");
         udp.send_to(b"pong", peer).unwrap();
     }
     worker.join().unwrap();
+}
+
+#[test]
+#[ignore = "isolated transport policy for the real proxy test"]
+fn udp_with_tcp_blocked() {
+    let proxy = std::env::var("WINSOCKS5_REAL_PROXY")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let target: SocketAddr = std::env::var("WINSOCKS5_ECHO_TARGET")
+        .unwrap()
+        .parse()
+        .unwrap();
+    common::configure(proxy, 5);
+    unsafe { std::env::set_var("SOCKS5_PROXY_TCP", "2") };
+    let (init, _, _) = exports::load();
+    assert_eq!(init(), 0);
+    let tcp = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    assert_eq!(
+        tcp.connect(&target.into()).unwrap_err().raw_os_error(),
+        Some(windows_sys::Win32::Networking::WinSock::WSAEACCES)
+    );
+    let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    udp.connect(target).unwrap();
+    udp.send(b"ping").unwrap();
+    let mut reply = [0; 4];
+    assert_eq!(udp.recv(&mut reply).unwrap(), 4);
+    assert_eq!(&reply, b"pong");
 }
 
 // PowerShell: $env:WINSOCKS5_REAL_PROXY='127.0.0.1:1080'; cargo test --test real_proxy -- --ignored --exact tcp_and_udp_through_real_proxy --nocapture
@@ -99,6 +128,17 @@ fn tcp_and_udp_through_real_proxy() {
     assert_eq!(body, b"pong");
     eprintln!("SOCKS5 core UDP exchange passed");
     drop(association);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "udp_with_tcp_blocked",
+            "--nocapture",
+        ])
+        .env("WINSOCKS5_ECHO_TARGET", udp_target.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
     common::configure(SocketAddr::V4(proxy), 5);
     let (init, _, _) = exports::load();
     assert_eq!(init(), 0);

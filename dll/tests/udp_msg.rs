@@ -262,6 +262,8 @@ fn run(case: &str, expected: &[&[u8]]) {
         )
         .env("SOCKS5_PROXY_TIMEOUT", "1")
         .env("SOCKS5_PROXY_DNS", "1")
+        .env_remove("SOCKS5_PROXY_TCP")
+        .env_remove("SOCKS5_PROXY_UDP")
         .env_remove("SOCKS5_PROXY_LOGIN")
         .env_remove("SOCKS5_PROXY_PASSWORD")
         .spawn()

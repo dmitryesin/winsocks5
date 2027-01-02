@@ -208,10 +208,18 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
     {
         return Route::Direct;
     }
-    if addr.is_ipv6() && cfg.ipv6 != Route::Proxy {
+    if addr.is_ipv6() && matches!(cfg.ipv6, Route::Block(_)) {
         return cfg.ipv6;
     }
-    if !cfg.proxy_dns && addr.port() == 53 {
+    let protocol = match kind {
+        SOCK_STREAM => cfg.tcp,
+        SOCK_DGRAM => cfg.udp,
+        _ => return Route::Direct,
+    };
+    if protocol != Route::Proxy {
+        return protocol;
+    }
+    if (addr.is_ipv6() && cfg.ipv6 == Route::Direct) || (!cfg.proxy_dns && addr.port() == 53) {
         return Route::Direct;
     }
     Route::Proxy
@@ -222,7 +230,7 @@ fn proxy_target(addr: Option<SocketAddr>, kind: i32) -> Result<Option<SocketAddr
     match destination_route(config(), addr, kind) {
         Route::Direct => Ok(None),
         Route::Proxy => Ok(Some(addr)),
-        Route::Block => Err(WSAEAFNOSUPPORT),
+        Route::Block(error) => Err(error),
     }
 }
 

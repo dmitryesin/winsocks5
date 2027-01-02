@@ -399,7 +399,9 @@ mod installation_tests {
         let cfg = Config {
             client: winsocks5_core::Socks5Client::new(proxy, timeout, None).unwrap(),
             proxy_dns: true,
-            ipv6: config::Route::Block,
+            ipv6: config::Route::Block(WSAEAFNOSUPPORT),
+            tcp: config::Route::Proxy,
+            udp: config::Route::Proxy,
         };
         let enabled = connect as *mut c_void;
         let queued = WSAConnect as *mut c_void;
