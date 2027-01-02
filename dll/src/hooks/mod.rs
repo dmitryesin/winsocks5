@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 use winsocks5_core::Address;
 
 mod apc;
+mod bypass;
 mod completion;
 mod config;
 mod install;
@@ -232,7 +233,10 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
     if local && matches!(cfg.lan, Route::Block(_)) {
         return cfg.lan;
     }
-    if protocol == Route::Direct || family == Route::Direct || (!cfg.proxy_dns && addr.port() == 53)
+    if protocol == Route::Direct
+        || family == Route::Direct
+        || (!cfg.proxy_dns && addr.port() == 53)
+        || cfg.bypass.contains(addr.ip())
     {
         return Route::Direct;
     }
@@ -244,7 +248,8 @@ fn destination_route(cfg: &config::Config, addr: SocketAddr, kind: i32) -> Route
             Route::Direct => return Route::Block(WSAEACCES),
             Route::Proxy => {}
         }
-        if cfg.lan != Route::Proxy && is_lan(resolver.ip()) {
+        if (cfg.lan != Route::Proxy && is_lan(resolver.ip())) || cfg.bypass.contains(resolver.ip())
+        {
             return Route::Block(WSAEACCES);
         }
     } else if local {

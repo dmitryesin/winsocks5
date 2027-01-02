@@ -405,6 +405,7 @@ mod installation_tests {
             tcp: config::Route::Proxy,
             udp: config::Route::Proxy,
             lan: config::Route::Proxy,
+            bypass: Default::default(),
         };
         let enabled = connect as *mut c_void;
         let queued = WSAConnect as *mut c_void;

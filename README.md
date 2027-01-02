@@ -127,6 +127,7 @@ A return value of `0` indicates success; otherwise the function returns a Winsoc
 | `SOCKS5_PROXY_DNS` | Set to `1` to apply normal proxy routing rules to intercepted TCP and UDP traffic on destination port 53. `0` selects direct delivery unless blocked by the address family, transport or LAN policy. | `0` |
 | `SOCKS5_PROXY_DNS_ADDRESS` | Optional resolver IP for proxied TCP and UDP port 53 when `SOCKS5_PROXY_DNS=1`. Enter a single IPv4 or IPv6 literal without brackets, port or zone. Invalid values return `WSAEINVAL` even when DNS proxying is disabled. | Unset |
 | `SOCKS5_PROXY_LAN` | Private and link-local destinations. `0` direct, `1` normal routing rules, `2` block with `WSAEACCES`. Other values fail initialization with `WSAEINVAL`. | `1` |
+| `SOCKS5_PROXY_BYPASS` | Comma-separated IPv4 and IPv6 addresses or CIDR networks for direct TCP and UDP on all ports. | Empty |
 
 Set both login and password to enable authentication; each must contain 1–255 UTF-8 bytes. If both are unset or empty, authentication is disabled. Credentials remain in the process memory for its lifetime.
 

@@ -5,6 +5,7 @@
 //! Process configuration. Parse and validate every request before installing hooks.
 
 use super::Result;
+use super::bypass::Bypass;
 use crate::address::{canonical_address, valid_proxy};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
@@ -39,9 +40,10 @@ pub(super) struct Config {
     pub(super) tcp: Route,
     pub(super) udp: Route,
     pub(super) lan: Route,
+    pub(super) bypass: Bypass,
 }
 
-type Environment = [Option<String>; 12];
+type Environment = [Option<String>; 13];
 
 impl Config {
     pub(super) fn family_route(&self, ip: IpAddr) -> Route {
@@ -74,6 +76,7 @@ impl Config {
             "SOCKS5_PROXY_LAN",
             "SOCKS5_PROXY_DNS_ADDRESS",
             "SOCKS5_PROXY_IPV4",
+            "SOCKS5_PROXY_BYPASS",
         ]) {
             *slot = match std::env::var(name) {
                 Ok(value) => Some(value),
@@ -99,6 +102,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         lan,
         dns_address,
         ipv4,
+        bypass,
     ] = values;
     let address = address.as_deref().unwrap_or("127.0.0.1");
     let port: u16 = port
@@ -173,6 +177,7 @@ fn parse_environment(values: Environment) -> Result<Config> {
         tcp,
         udp,
         lan,
+        bypass: Bypass::parse(bypass.as_deref().unwrap_or_default())?,
     })
 }
 
@@ -181,6 +186,37 @@ mod environment_tests {
     use super::super::destination_route;
     use super::*;
     use windows_sys::Win32::Networking::WinSock::{SOCK_DGRAM, SOCK_STREAM};
+
+    #[test]
+    fn bypass_precedence_and_dns_override() {
+        use Route::*;
+        for kind in [SOCK_STREAM, SOCK_DGRAM] {
+            let mut vars = Environment::default();
+            vars[12] = Some("192.168.1.0/24,203.0.113.53,fd12::/16".into());
+            let mut cfg = parse_environment(vars).unwrap();
+            let route =
+                |cfg: &Config, addr: &str| destination_route(cfg, addr.parse().unwrap(), kind);
+            assert_eq!(route(&cfg, "192.168.1.10:443"), Direct);
+            assert_eq!(route(&cfg, "[::ffff:192.168.1.10]:80"), Direct);
+            assert_eq!(route(&cfg, "192.168.2.10:443"), Proxy);
+            assert_eq!(route(&cfg, "[fd12::1]:443"), Block(WSAEAFNOSUPPORT));
+            cfg.ipv6 = Proxy;
+            assert_eq!(route(&cfg, "[fd12::1]:443"), Direct);
+            cfg.proxy_dns = true;
+            cfg.dns_address = Some("203.0.113.53:53".parse().unwrap());
+            assert_eq!(route(&cfg, "192.0.2.1:53"), Block(WSAEACCES));
+            cfg.dns_address = Some("203.0.113.54:53".parse().unwrap());
+            assert_eq!(route(&cfg, "192.0.2.1:53"), Proxy);
+            assert_eq!(route(&cfg, "192.168.1.1:53"), Direct);
+            cfg.lan = Block(WSAEACCES);
+            assert_eq!(route(&cfg, "192.168.1.1:53"), Block(WSAEACCES));
+            cfg.tcp = Block(WSAEACCES);
+            cfg.udp = Block(WSAEACCES);
+            assert_eq!(route(&cfg, "203.0.113.53:80"), Block(WSAEACCES));
+            cfg.ipv4 = Block(WSAEAFNOSUPPORT);
+            assert_eq!(route(&cfg, "203.0.113.53:80"), Block(WSAEAFNOSUPPORT));
+        }
+    }
 
     #[test]
     fn dns_address_validation_and_routing() {
@@ -497,6 +533,7 @@ mod environment_tests {
                 Some("5".into()),
                 Some("user".into()),
                 Some("pass".into()),
+                None,
                 None,
                 None,
                 None,

@@ -267,6 +267,7 @@ fn run(case: &str, expected: &[&[u8]]) {
         .env_remove("SOCKS5_PROXY_LAN")
         .env_remove("SOCKS5_PROXY_DNS_ADDRESS")
         .env_remove("SOCKS5_PROXY_IPV4")
+        .env_remove("SOCKS5_PROXY_BYPASS")
         .env_remove("SOCKS5_PROXY_LOGIN")
         .env_remove("SOCKS5_PROXY_PASSWORD")
         .spawn()

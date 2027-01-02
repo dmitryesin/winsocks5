@@ -2063,6 +2063,56 @@ fn lan_policy_child() {
         assert_eq!(init(), if mode == "1" { 0 } else { WSAEALREADY });
     }
 
+    check_local_routes(&listener, &mode);
+}
+
+#[test]
+#[ignore = "isolated bypass configuration"]
+fn bypass_policy_child() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    common::configure(listener.local_addr().unwrap(), 3);
+    let (init, _, _) = exports::load();
+    let ip = std::env::var("WINSOCKS5_TEST_LOCAL_V4").unwrap_or_else(|_| "192.168.1.10".into());
+    unsafe {
+        std::env::set_var("SOCKS5_PROXY_IPV6", "1");
+        std::env::set_var("SOCKS5_PROXY_DNS_ADDRESS", &ip);
+        std::env::set_var("SOCKS5_PROXY_BYPASS", "10.0.0.0/8,invalid");
+        assert_eq!(init(), WSAEINVAL);
+        std::env::set_var(
+            "SOCKS5_PROXY_BYPASS",
+            format!("{ip}, fe80::1/10, fc00::/7, {ip}"),
+        );
+        assert_eq!(init(), 0);
+        // Equivalent configurations must compare equal after normalization.
+        std::env::set_var("SOCKS5_PROXY_BYPASS", format!("fc00::/7,{ip}/32,fe80::/10"));
+        assert_eq!(init(), 0);
+        std::env::remove_var("SOCKS5_PROXY_BYPASS");
+        assert_eq!(init(), WSAEALREADY);
+    }
+    // The override must never be sent directly to an excluded resolver.
+    let dns: SocketAddr = "192.0.2.53:53".parse().unwrap();
+    assert_eq!(
+        tcp_socket()
+            .connect(&dns.into())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(WSAEACCES)
+    );
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    assert_eq!(
+        socket.send_to(b"query", dns).unwrap_err().raw_os_error(),
+        Some(WSAEACCES)
+    );
+    let server = proxy(&listener, 1, 0);
+    let sock = tcp_socket();
+    sock.connect(&TARGET.into()).unwrap();
+    exchange(sock, false);
+    server.join().unwrap();
+    // LAN remains in proxy mode. Only the configured addresses go direct.
+    check_local_routes(&listener, "0");
+}
+
+fn check_local_routes(listener: &TcpListener, mode: &str) {
     let local_v4 = std::env::var("WINSOCKS5_TEST_LOCAL_V4")
         .ok()
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -2109,7 +2159,7 @@ fn lan_policy_child() {
     }
 
     // Interleave private and public destinations on an active UDP association.
-    let relay = udp_echo_proxy(&listener);
+    let relay = udp_echo_proxy(listener);
     let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
     sock.set_read_timeout(Some(TIME)).unwrap();
     let echo = |target| {
@@ -2117,7 +2167,7 @@ fn lan_policy_child() {
         msg::check_reply(&sock, target, b"echo");
     };
     echo(TARGET);
-    match mode.as_str() {
+    match mode {
         "0" => {
             if let Some(ip) = local_v4 {
                 let sink = UdpSocket::bind((ip, 0)).unwrap();
@@ -2173,6 +2223,11 @@ fn check_lan_delivery(addr: SocketAddr, direct: bool) {
 
 #[test]
 fn winsock_end_to_end() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "bypass_policy_child", "--nocapture"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "bypass policy");
     for mode in ["0", "1", "2"] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "ipv4_policy_child", "--nocapture"])
